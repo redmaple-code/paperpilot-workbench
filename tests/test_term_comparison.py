@@ -15,6 +15,40 @@ def candidate(view, name):
     return next(item for item in view['items'] if item['canonical']==name)
 
 
+def test_curated_candidate_stays_covered_until_its_evidence_changes(client):
+    from paperpilot.services import manuscript_plan, term_comparison
+
+    project = ok(client.post('/api/projects', json={'name':'Reviewed paper'}))['project']['id']
+    base = f'/api/projects/{project}'
+    content = 'This paper uses a numerical flux.\nCPU time and CPU usage are reported.'
+    ok(client.put(base+'/files', json={'path':'main.tex','base_version':1,'content':content}))
+    comparison = base + '/terminology/comparison'
+    view = ok(client.post(comparison+'/preview', json={}))
+    flux, cpu = candidate(view,'numerical flux'), candidate(view,'CPU')
+    details = {'canonical':'数值通量','aliases':['numerical flux'],'sources':flux['sources'],'definition':''}
+    with app.db() as conn:
+        for item, action, value in [(flux,'pending',details),(cpu,'exclude',{})]:
+            conn.execute('INSERT INTO term_candidate_reviews VALUES(?,?,?,?,NULL,NULL,?,?)',
+                         (project,item['id'],manuscript_plan.key(item),action,'本次复核',manuscript_plan.dump(value)))
+    reviewed = ok(client.post(comparison+'/preview', json={}))
+    assert not any(row['id']==cpu['id'] for row in reviewed['items'])
+    assert candidate(reviewed,'数值通量')['reviewed']
+    payload = {'request_id':'add-reviewed','fingerprint':reviewed['fingerprint'],
+               'decisions':{flux['id']:{'action':'add'}}}
+    term = ok(client.post(comparison+'/apply', json=payload))['items'][0]
+    assert ok(client.post(comparison+'/apply', json=payload))['idempotent_replay']
+    saved = candidate(ok(client.post(comparison+'/preview', json={})), '数值通量')
+    assert saved['status']=='covered' and saved['target']['id']==term['id']
+    with app.db() as conn:
+        original = term_comparison.preview(conn, project_id=project, use_reviews=False)
+    assert candidate(original,'CPU')['id']==cpu['id']
+    ok(client.put(base+'/files', json={'path':'main.tex','base_version':2,
+                                      'content':content+'\nA different numerical flux is introduced.'}))
+    revised = ok(client.post(comparison+'/preview', json={}))
+    assert not candidate(revised,'数值通量').get('reviewed')
+    assert candidate(revised,'CPU')['id']==cpu['id']
+
+
 def test_staged_author_batch_matches_library_and_can_create_project(client):
     reference=ok(client.post('/api/references',json={'title':'Adaptive Flux Filter','doi':'10.1000/filter'}))
     base='/api/manuscript-imports'
@@ -110,6 +144,41 @@ def test_abbreviation_collision_requires_distinct_name_for_separate_term(client)
     assert next(term for term in terms if term['id']==old['id'])['definition']=='Existing first method.'
     history=ok(client.get(f"{comparison}/{result['items'][0]['id']}/history"))
     assert [source['id'] for source in history['versions'][0]['sources']]==[proof]
+
+
+def test_paper_candidate_and_saved_term_edits_keep_source_history(client):
+    project = ok(client.post('/api/projects', json={'name': 'Paper edits'}))['project']['id']
+    base = f'/api/projects/{project}'
+    ok(client.put(base + '/files', json={'path': 'main.tex', 'base_version': 1,
+        'content': 'Adaptive Flux Filter (AFF) is used in the first method.'}))
+    ok(client.post(base + '/terms', json={'term': 'Existing', 'aliases': 'Other alias'}))
+    comparison = base + '/terminology/comparison'
+    preview = ok(client.post(comparison + '/preview', json={}))
+    item = candidate(preview, 'AFF')
+    choice = {'action': 'add', 'canonical': 'AFF filter', 'definition': 'Author definition.', 'replace_aliases': True}
+    adopt = {'fingerprint': preview['fingerprint'], 'request_id': 'author-edit'}
+
+    def apply(choice):
+        return client.post(comparison + '/apply', json=adopt | {'decisions': {item['id']: choice}})
+
+    assert apply(choice).json()['detail']['code'] == 'term_aliases_required'
+    assert apply(choice | {'aliases': ['Other alias']}).status_code == 409
+    picked = ok(apply(choice | {'aliases': ['AFF']}))['items'][0]
+    term_id = picked['id']
+    path = base + '/terms/' + term_id
+    edit = {'term': 'Revised filter', 'definition': '', 'aliases': '', 'expected_version': 1, 'request_id': 'saved-edit'}
+    assert client.put(path, json=edit | {'aliases': 'Existing'}).status_code == 409
+    updated = ok(client.put(path, json=edit))
+    assert ok(client.put(path, json=edit)) == updated
+    assert client.put(path, json=edit | {'request_id': 'stale'}).json()['detail']['code'] == 'term_version_conflict'
+    latest, prior = ok(client.get(f'{comparison}/{term_id}/history'))['versions']
+    assert latest['version'] == 2 and prior['version'] == 1
+    assert latest['snapshot']['term'] == 'Revised filter'
+    assert latest['snapshot']['definition'] == latest['snapshot']['aliases'] == ''
+    assert prior['snapshot']['definition'] == 'Author definition.'
+    assert prior['snapshot']['aliases'] == 'AFF'
+    assert latest['sources'] == prior['sources']
+    assert 'Adaptive Flux Filter (AFF)' in latest['sources'][0]['quote']
 
 
 def test_tex_project_only_recognizes_reachable_manuscript_sections(client):

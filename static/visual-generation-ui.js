@@ -36,6 +36,36 @@
     const edges=kind==="scene_graph"?sceneEdges:nodes.slice(1).map((n,i)=>({source:nodes[i].id,target:n.id}));
     return kind==="scene_graph"?{schema_version:1,width:Number($("#drawingWidth").value),height:Number($("#drawingHeight").value),nodes,edges}:{nodes,edges};
   }
+  async function showRules(pid) {
+    const {rules}=await pp.api(base(pid)+'/style-rules');
+    if(pid!==projectId)return;
+    const list=$('#drawingRuleList'); list.replaceChildren();
+    for(const rule of rules){
+      const row=document.createElement('p');
+      row.textContent=`${names[rule.kind]} · v${rule.version} · ${rule.status==='approved'?'已批准':'候选'} · ${JSON.stringify(rule.values)} `;
+      if(rule.status==='candidate'){
+        const accept=document.createElement('button');accept.type='button';accept.textContent='批准此版本';
+        accept.onclick=()=>perform(async()=>{if(pid!==projectId)return;await post('/style-rules/'+rule.id+'/approve',{},pid);await showRules(pid);});
+        row.append(accept);
+      }
+      list.append(row);
+    }
+    if(!rules.length)list.textContent='本论文暂无风格规则。';
+  }
+  $('#listDrawingRules').onclick=()=>perform(()=>showRules(projectId));
+  $('#addDrawingRule').onclick=()=>perform(async()=>{
+    const pid=projectId,kind=$('#ruleKind').value;
+    let values; try{values=JSON.parse($('#ruleValues').value);}catch{throw new Error('请输入有效的 JSON 对象。');}
+    await post('/style-rules/'+kind,{request_id:uid(),values},pid);await showRules(pid);
+  });
+  $('#ruleKind').onchange=()=>{$('#ruleValues').placeholder=$('#ruleKind').value==='ai_image'?'{"palette":"muted"}':'{"fill":"#edf2f0"}';};
+  $('#previewDrawingPlan').onclick=()=>perform(async()=>{
+    const pid=projectId,kind=$('#drawingType').value;
+    const constraints=kind!=='ai_image' && $('#drawingUseFill').checked ? {fill:$('#drawingFill').value} : {};
+    const plan=await post('/style-plans/compile',{selected_type:kind,spec:collectSpec(),constraints,expected_revision:run.revision,request_id:uid()},pid);
+    if(pid===projectId)$('#drawingStyleSources').textContent=JSON.stringify(plan,null,2);
+  });
+  document.addEventListener('paperpilot:project-changed',()=>{$('#drawingRuleList').replaceChildren();$('#ruleValues').value='';});
   function fillInput(item){
     $("#drawingType").value=item.selected_type||item.recommendation.suggested_type;
     const spec=item.spec||{};

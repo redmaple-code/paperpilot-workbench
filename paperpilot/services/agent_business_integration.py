@@ -127,13 +127,18 @@ def configure(app_module):
             except SearchSessionError:
                 response["warning"] = "临时检索会话已失效；已提交的交接结果仍可在文献页面查看。"
 
-    adapters = agent_domain_adapters.adapters()
+    adapters = {}
+    for operation, definition in agent_domain_adapters.adapters().items():
+        agent_actions.register_operation(adapters, operation, **definition)
     def validate_scope(pid, payload, cid):
         candidate(pid, payload)
         if owners.get((str(a.DB_PATH), pid, payload["search_id"]), "") != cid:
             raise ProjectServiceError(409, "target_changed", "检索候选属于另一会话，请回到原会话后交接。")
-    for kind in ["reference", "oa"]:
-        adapters[kind] = {"preview": lambda *args, kind=kind: search_preview(kind, *args), "apply": lambda *args, kind=kind: search_apply(kind, *args), "after_commit": after_commit, "validate_scope": validate_scope}
+    for kind, title in [("reference", "参考文献交接"), ("oa", "公开全文导入")]:
+        agent_actions.register_operation(adapters, kind, title=title, kind="reference_candidate",
+            preview=lambda *args, kind=kind: search_preview(kind, *args),
+            apply=lambda *args, kind=kind: search_apply(kind, *args),
+            after_commit=after_commit, validate_scope=validate_scope)
     original_logic = adapters["logic"]["apply"]
 
     def apply_logic(conn, pid, payload, version, selection, request_id):

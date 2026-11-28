@@ -59,7 +59,7 @@ export class AgentBase {
     this.registry = new Map();
     this.limits = { ...DEFAULT_LIMITS, ...options.limits };
     for (const [key, value] of Object.entries(this.limits)) {
-      if (!(key in DEFAULT_LIMITS) || !Number.isFinite(value) || value <= 0) {
+      if (!(key in DEFAULT_LIMITS) || !Number.isFinite(value) || (key === 'toolCalls' ? value < 0 : value <= 0)) {
         throw new AgentBaseError('invalid_limits', `Invalid run limit ${key}`);
       }
       if (key !== 'seconds' && !Number.isInteger(value)) throw new AgentBaseError('invalid_limits', `${key} must be an integer`);
@@ -468,7 +468,7 @@ export class AgentBase {
     if (Object.values(saved.calls).some(call => call.runId === requestId && ['unknown', 'pending'].includes(call.status))) {
       return Promise.reject(new AgentBaseError('result_unknown', 'Reconcile unknown external calls before resuming'));
     }
-    if (run.usage.modelCalls >= run.limits.modelCalls || run.usage.toolCalls >= run.limits.toolCalls
+    if (run.usage.modelCalls >= run.limits.modelCalls || (run.limits.toolCalls > 0 && run.usage.toolCalls >= run.limits.toolCalls)
       || run.usage.tokens >= run.limits.tokens || run.elapsedMs >= run.limits.seconds * 1000) {
       return this.store.update(state => {
         Object.assign(state.runs[requestId], { status: 'blocked', errorCode: 'budget_exhausted' });
@@ -536,6 +536,13 @@ export class AgentBase {
     for (const call of modelCalls) {
       if (messages.length === call.messageIndex) messages.push(call.result);
       else if (['error', 'aborted'].includes(messages[call.messageIndex]?.stopReason)) messages[call.messageIndex] = call.result;
+    }
+    // A confirmed failed response has no answer to replay. Resume from its input.
+    const lastIndex = messages.length - 1;
+    if (messages[lastIndex]?.stopReason === 'error' && Object.values(saved.calls).some(call =>
+      call.runId === runId && call.kind === 'model' && call.purpose === 'response' &&
+      call.status === 'failed' && call.messageIndex === lastIndex)) {
+      messages.pop();
     }
     this.agent.state.messages = messages;
     const lastAssistant = [...messages].reverse().find(message => message.role === 'assistant');

@@ -53,6 +53,14 @@ def initialize_schema(conn):
         );
     """)
 
+    if 'version' not in {row[1] for row in conn.execute("PRAGMA table_info(result_library_layout)")}:
+        conn.execute("ALTER TABLE result_library_layout ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+
+
+def layout_version(conn, pid):
+    row = conn.execute("SELECT version FROM result_library_layout WHERE project_id=?", (pid,)).fetchone()
+    return row[0] if row else 0
+
 
 def _shape(columns, meta):
     names = {re.sub(r"[\s-]+", "_", column.strip().casefold()) for column in columns}
@@ -272,7 +280,7 @@ def grouping_descriptors(items):
         }
 
 
-def write_layout(conn, pid, groups, available):
+def validated_layout(groups, available):
     layout = {}
     if not isinstance(groups, list) or not 1 <= len(groups) <= len(available):
         raise ProjectServiceError(422, "invalid_result_groups", "分组应包含当前论文中可整理的结果条目。")
@@ -288,12 +296,17 @@ def write_layout(conn, pid, groups, available):
             if not isinstance(key, str) or key not in available or key in layout:
                 raise ProjectServiceError(422, "invalid_result_groups", "分组方案中有重复或未知的条目。")
             layout[key] = {"type": category, "name": title.strip()}
+    return layout
+
+
+def write_layout(conn, pid, groups, available):
+    layout = validated_layout(groups, available)
     agent_actions.require_writable(conn, pid)
     prior = conn.execute("SELECT layout_json FROM result_library_layout WHERE project_id=?", (pid,)).fetchone()
     merged = json.loads(prior["layout_json"]) if prior else {}
     merged.update(layout)
     conn.execute("""INSERT INTO result_library_layout(project_id,layout_json) VALUES(?,?)
-        ON CONFLICT(project_id) DO UPDATE SET layout_json=excluded.layout_json""",
+        ON CONFLICT(project_id) DO UPDATE SET layout_json=excluded.layout_json,version=result_library_layout.version+1""",
         (pid, json.dumps(merged, ensure_ascii=False)))
     return len(layout)
 

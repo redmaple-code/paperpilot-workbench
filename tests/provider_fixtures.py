@@ -1,8 +1,38 @@
 """Persisted test results for isolated consumer tests; never cloud test evidence."""
+import json
 import uuid
 import app
 import os
 from paperpilot.services import provider_runtime
+
+
+def innovation_agent_fixture(messages):
+    task_index = max(i for i, message in enumerate(messages) if message["role"] == "user")
+    tools = [message for message in messages[task_index + 1:] if message["role"] == "tool"]
+    read = "read_innovation_context"
+    response = {"ok": True, "usage": {"total_tokens": 80}}
+    if len(tools) == 3:
+        return response | {"content": "候选已保存。先核对引言对局部传感器的动机，再补充固定混合与自适应混合的对照。"}
+    if not tools:
+        name, arguments = read, {"section": "material", "kind": "file", "id": "main.tex", "query": "局部传感器"}
+    elif len(tools) == 1:
+        name, arguments = read, {"section": "dependencies", "kind": "outline", "query": "引言"}
+    else:
+        source, chapter = [json.loads(message["content"])["data"]["items"][0] for message in tools]
+        name, arguments = "propose_innovation", {
+            "claim": "通过局部传感器在分辨率权重和模板对比权重之间自适应混合。",
+            "suggested_role": "secondary",
+            "difference": "需要以相同的凸混合结构对照固定系数。",
+            "scope": "限于稿件定义的模板与传感器，性能结论待验证。",
+            "source": {k: source[k] for k in ("kind", "id", "anchor", "offset", "fingerprint")},
+            "support": [{"description": "补出局部传感器的引言动机及消融实验。",
+                         "expected_output": "固定与自适应系数的误差对照",
+                         "refs": [{k: chapter[k] for k in ("kind", "id", "version")}]}],
+        }
+    return response | {"content": "", "tool_calls": [{
+        "id": f"innovation-{len(tools)}",
+        "type": "function", "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+    }]}
 
 
 def seed_generation_fixture(profile_id,model,modes=('chat',)):

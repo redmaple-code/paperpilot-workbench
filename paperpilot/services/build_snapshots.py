@@ -49,6 +49,20 @@ def create(conn: sqlite3.Connection, project_id: str, request_id: str, purpose: 
         return previous | {"idempotent_replay": True}
     if expected_project_revision is not None and int(project["project_revision"]) != int(expected_project_revision):
         raise ProjectServiceError(409, "project_revision_conflict", "项目内容已变化，请重新创建构建快照。")
+    files, refs, setting_view, manifest = prepare(conn, project, purpose, asset_storage_root, draft_source, candidate_id)
+    snapshot_id = uuid.uuid4().hex
+    stamp = _now()
+    manifest['request_params'] = {'purpose':purpose, 'draft_source':draft_source, 'candidate_id':candidate_id,
+                                  'expected_project_revision':expected_project_revision}
+    conn.execute("INSERT INTO build_snapshots(id,project_id,snapshot_version,project_revision,purpose,manifest_json,files_json,references_json,settings_json,request_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (snapshot_id, project_id, 1, int(project["project_revision"]), purpose, _json(manifest), _json(files), _json(refs), _json(setting_view), request_id, stamp))
+    for item in manifest["assets"]:
+        visual_assets.add_reference(conn, project_id, item["version_id"], "build_snapshot", snapshot_id)
+    return payload(conn.execute("SELECT * FROM build_snapshots WHERE id=?", (snapshot_id,)).fetchone())
+
+
+def prepare(conn, project, purpose, asset_storage_root, draft_source, candidate_id):
+    """Resolve exactly the same frozen inputs for a proposal preview and its queued build."""
+    project_id = project["id"]
     files = [dict(row) for row in conn.execute("SELECT path,content FROM files WHERE project_id=? ORDER BY path", (project_id,))]
     versions = version_map(conn, project_id)
     for item in files:
@@ -61,8 +75,6 @@ def create(conn: sqlite3.Connection, project_id: str, request_id: str, purpose: 
         snap = json.loads(row["citation_snapshot_json"] or "{}")
         refs.append({"cite_key": row["cite_key"], "reference_version": row["reference_version"], **snap})
     setting_view = settings.read(conn, project_id)
-    snapshot_id = uuid.uuid4().hex
-    stamp = _now()
     manifest = _manifest(files, refs, int(project["project_revision"]), purpose, setting_view)
     asset_manifest = visual_assets.capture_manifest(conn, project_id, files)
     if asset_manifest:
@@ -75,15 +87,11 @@ def create(conn: sqlite3.Connection, project_id: str, request_id: str, purpose: 
     manifest['project_domain_id'] = str(project['domain_id'] or '')
     manifest['source'] = source
     manifest['baseline_files'] = baseline_files
-    manifest['request_params'] = {'purpose': purpose, 'draft_source': draft_source, 'candidate_id': candidate_id, 'expected_project_revision': expected_project_revision}
     from paperpilot.services import visual_evidence
     # Read-only advisory projection; snapshot creation never runs a vision model.
     manifest["visual_reports"] = [visual_evidence.current(conn, project_id, item["version_id"], "build") for item in asset_manifest]
     manifest["identity"] = hashlib.sha256(_json({"text_identity": manifest["identity"], "assets": asset_manifest, 'build_profile': manifest['build_profile'], 'source': source, 'project_domain_id': manifest['project_domain_id']}).encode("utf-8")).hexdigest()
-    conn.execute("INSERT INTO build_snapshots(id,project_id,snapshot_version,project_revision,purpose,manifest_json,files_json,references_json,settings_json,request_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (snapshot_id, project_id, 1, int(project["project_revision"]), purpose, _json(manifest), _json(files), _json(refs), _json(setting_view), request_id, stamp))
-    for item in asset_manifest:
-        visual_assets.add_reference(conn, project_id, item["version_id"], "build_snapshot", snapshot_id)
-    return payload(conn.execute("SELECT * FROM build_snapshots WHERE id=?", (snapshot_id,)).fetchone())
+    return files, refs, setting_view, manifest
 
 
 def build_profile(conn=None, project_id=None):
@@ -343,3 +351,57 @@ def prepare_restore(conn: sqlite3.Connection, project_id: str, job_id: str, requ
     from paperpilot.services.build_restores import prepare
     return prepare(conn, project_id, job_id, request_id, include_paths, remove_paths=remove_paths, setting_keys=setting_keys, restore_build_environment=restore_build_environment, preview_fingerprint=preview_fingerprint, storage_root=storage_root)
 
+
+def agent_builds(conn, scope):
+    jobs = list_jobs(conn, scope.project_id, 8)
+    return [{"id":j["id"],"version":j["snapshot_id"],"status":j["status"],"purpose":j["purpose"],
+             "current":j["current"],"artifact_sha256":j.get("artifact_sha256",""),
+             "diagnostics":[{k:d[k] for k in ("code","message","path","line","severity") if k in d}
+                            for d in j["diagnostics"][:12] if isinstance(d,dict)]} for j in jobs]
+
+
+def agent_pdf(conn, scope):
+    return [j for j in agent_builds(conn, scope) if j["status"]=="succeeded" and j["artifact_sha256"]]
+
+
+def register_agent_action(adapters, storage_root, enqueue, wake):
+    from paperpilot.domain.schemas import CompileIn
+    from paperpilot.services import agent_actions, agent_domain_adapters
+
+    def request(payload, request_id=None):
+        if set(payload) - {"purpose","draft_source","candidate_id","snapshot_id"}:
+            raise ProjectServiceError(422, "invalid_build_input", "请指定构建用途和来源。")
+        try:
+            return CompileIn(**payload, request_id=request_id)
+        except ValueError as exc:
+            raise ProjectServiceError(422, "invalid_build_input", "构建用途或来源无效。") from exc
+
+    def preview(conn, pid, data, version, selection):
+        args = request(data)
+        project = agent_actions.require_writable(conn, pid)
+        agent_domain_adapters.check_version(project["project_revision"], version)
+        if args.snapshot_id:
+            snapshot = get(conn, pid, args.snapshot_id)
+            if snapshot["purpose"] != args.purpose:
+                raise ProjectServiceError(409, "build_purpose_mismatch", "构建用途与快照不一致。")
+            manifest = snapshot["manifest"]
+        else:
+            _, _, _, manifest = prepare(conn, project, args.purpose, storage_root(), args.draft_source or "all", args.candidate_id)
+        return {"purpose":args.purpose, "identity":manifest["identity"], "source":manifest.get("source"),
+                "files":manifest["files"], "assets":manifest.get("assets",[]), "snapshot_id":args.snapshot_id}
+
+    def apply(conn, pid, data, version, selection, request_id):
+        result = enqueue(conn, pid, request(data, "agent-build:" + request_id))
+        return {"id":result["build_job"]["id"], "version":result["snapshot"]["id"], "status":result["build_job"]["status"],
+                "status_url":result["status_url"], "message":result["log"]}
+
+    agent_actions.register_operation(adapters, "compile", title="提交版本化构建", preview=preview, apply=apply,
+                                     after_commit=lambda response:wake() if response["result"]["status"]=="queued" else None)
+
+
+def agent_pdf_target(conn, pid, target):
+    job = get_job(conn,pid,target["id"])
+    if not job.get("artifact_sha256") or job["status"]!="succeeded" or target.get("version") not in ("",job["snapshot_id"]):
+        raise ProjectServiceError(409,"pdf_unavailable","所选构建没有匹配的 PDF。")
+    saved = get(conn,pid,job["snapshot_id"])
+    return {"id":job["id"],"version":saved["id"],"sha256":job["artifact_sha256"],"sources":saved["manifest"]["files"]}

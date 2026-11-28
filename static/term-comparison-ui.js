@@ -6,7 +6,8 @@
   const grades = { fulltext:'全文', excerpt:'原文摘录', abstract:'摘要', metadata:'仅书目信息', unreadable:'附件不可读' };
   const sourceLabels = { manuscript:'稿件', reference:'文献', domain:'领域术语库' };
   const readableGrades = new Set(['fulltext','excerpt','abstract']);
-  const readableReference = source => source.kind === 'reference' && readableGrades.has(source.grade) && Boolean(source.quote?.trim());
+  const readableReference = source => source.kind === 'reference' && !source.comparison_only
+    && readableGrades.has(source.grade) && Boolean(source.quote?.trim());
   const hasLiterature = item => item.sources.some(readableReference);
   const size = 12;
   const node = (tag, text, attributes={}) => {
@@ -59,9 +60,10 @@
 
   function evidence(source) {
     const heading = [sourceLabels[source.kind],source.name,source.location,
-      source.grade ? grades[source.grade] : ''].filter(Boolean).join(' · ');
+      source.grade ? grades[source.grade] : '',source.support].filter(Boolean).join(' · ');
     const block = disclosure(heading,node('blockquote',source.quote || '此处没有可显示的摘录。'));
     if (source.definition) block.append(node('p','可选定义 · '+source.definition));
+    if (source.review_note) block.append(node('p',source.review_note));
     if (source.suggestion) block.append(node('p','AI 建议草案 · '+source.suggestion));
     if (source.url?.startsWith('/api/manuscript-imports/')) block.append(node('a','下载稿件原件',{href:source.url}));
     if (source.kind==='reference' && (/^https?:\/\//i.test(source.source_url||'') || source.url?.endsWith('/pdf'))) {
@@ -82,6 +84,7 @@
       for (const entry of result.versions) {
         const section=disclosure(`v${entry.version}${entry.version===result.term.version ? ' · 当前' : ''}`,
           node('p',entry.snapshot.definition||'定义待补'),
+          ...[...new Set(entry.sources.map(source=>source.field_note).filter(Boolean))].map(note=>node('p',note)),
           ...(entry.snapshot.aliases ? [node('p','别名 · '+entry.snapshot.aliases)] : []),
           ...entry.sources.map(evidence));
         section.open=entry.version===result.term.version;
@@ -239,19 +242,43 @@
         const canonical=node('input',null,{maxlength:'120','aria-label':`${item.canonical} 规范名`});
         canonical.value=choice.canonical??(choice.action==='separate' && item.target ? '' : item.canonical);
         const aliases=node('input',null,{maxlength:'4000','aria-label':`${item.canonical} 别名`});
-        aliases.value=(choice.aliases??item.aliases).join('，');
+        const mergeTarget=()=>item.existing.find(old=>old.id===target.value);
+        const suggestedAliases=()=>[...new Set([
+          ...aliasNames(choice.action==='merge' ? mergeTarget()?.aliases || '' : ''), ...item.aliases,
+        ])];
+        aliases.value=(choice.aliases??suggestedAliases()).join('，');
         const meaning=node('select',null,{'aria-label':`${item.canonical} 定义来源`});
         meaning.append(new Option(choice.action==='merge' ? '保留已有定义' : '待补定义',''));
         for (const source of item.sources.filter(source=>source.definition)) {
           meaning.append(new Option(`${source.location} · ${source.definition.slice(0,100)}`,source.id));
         }
-        meaning.value=choice.definition_id||'';
+        meaning.append(new Option('手动填写',':manual'));
+        meaning.value=choice.definition != null ? ':manual' : choice.definition_id||'';
+        const manual=node('textarea',null,{maxlength:'12000','aria-label':`${item.canonical} 手填定义`});
+        manual.value=choice.definition??'';
+        const manualField=label('手填定义',manual);
+        manualField.hidden=meaning.value!==':manual';
         if (choice.action==='merge') fields.append(label('合并目标',target));
-        fields.append(label('规范名',canonical),label('别名（逗号分隔）',aliases),label('定义来源',meaning));
-        target.onchange=()=>{choice.target_id=target.value; canonical.value=item.existing.find(old=>old.id===target.value).term; choice.canonical=canonical.value;};
+        fields.append(label('规范名',canonical),label('别名（逗号分隔）',aliases),label('定义来源',meaning),manualField);
+        target.onchange=()=>{
+          choice.target_id=target.value;
+          canonical.value=mergeTarget().term;
+          choice.canonical=canonical.value;
+          if (!choice.replace_aliases) aliases.value=suggestedAliases().join('，');
+        };
         canonical.oninput=()=>{choice.canonical=canonical.value;};
-        aliases.oninput=()=>{choice.aliases=aliasNames(aliases.value);};
-        meaning.onchange=()=>{choice.definition_id=meaning.value||null;};
+        aliases.oninput=()=>{
+          choice.aliases=aliasNames(aliases.value);
+          choice.replace_aliases=true;
+        };
+        meaning.onchange=()=>{
+          const manualSelected=meaning.value===':manual';
+          choice.definition_id=manualSelected ? null : meaning.value||null;
+          choice.definition=manualSelected ? manual.value : null;
+          manualField.hidden=!manualSelected;
+          if (manualSelected) manual.focus();
+        };
+        manual.oninput=()=>{choice.definition=manual.value;};
         if (choice.action==='separate' && item.status==='conflict') {
           const options=node('div',null,{class:'term-comparison-reference-list'});
           for (const source of item.sources) {

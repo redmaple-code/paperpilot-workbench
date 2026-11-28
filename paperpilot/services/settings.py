@@ -300,3 +300,8 @@ def sync_commit(conn: sqlite3.Connection, project_id: str, expected_baseline_ver
     conn.execute("INSERT INTO project_setting_events(id,project_id,request_id,action,base_version,result_json,created_at) VALUES(?,?,?,?,?,?,?)", (uuid.uuid4().hex, project_id, request_id, "sync", expected_baseline_version, _json(result), stamp))
     return result
 
+
+def agent_preferences(conn, scope):
+    view = effective(conn, scope.project_id)
+    return [{"id":key, "version":view["sources"][key]["version"], "value":value,
+             "source":view["sources"][key]["source"]} for key,value in view["effective"].items() if value]

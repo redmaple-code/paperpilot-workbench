@@ -19,10 +19,9 @@ def run(base_url, output):
 
         page.goto(url + "#outline/formal")
         expect(page.locator("#ocEmpty")).to_have_text("还没有章节节点")
-        expect(page.locator("#workspaceAssistant")).to_be_hidden()
-        assert page.locator("#paperArtifact").count() == 0
-        page.get_by_role("button", name="论文 Agent", exact=True).click()
         expect(page.locator("#workspaceAssistant")).to_be_visible()
+        assert page.locator("#paperArtifact").count() == 0
+        expect(page.locator("#workspaceAssistant").get_by_role("heading", name="大纲对话")).to_be_visible()
         page.locator("#closeWorkspaceAssistant").click()
         expect(page.locator("#workspaceAssistant")).to_be_hidden()
 
@@ -97,8 +96,11 @@ def run(base_url, output):
         page.locator("#paperToolSearch").fill("章节大纲")
         page.locator('[data-tool-id="outline"]').get_by_role("button", name="打开", exact=True).click()
         page.wait_for_url(f"**/outline?project={project}#outline/nodes")
-        expect(page.get_by_role("button", name="从创意生成大纲")).to_be_visible()
-        page.locator('#outline [data-task="formal"]').click()
+        page.get_by_role("button", name="大纲对话", exact=True).click()
+        expect(page.get_by_role("textbox", name="和 Agent 讨论大纲")).to_be_visible()
+        page.locator("#closeWorkspaceAssistant").click()
+        page.get_by_text("大纲管理", exact=True).click()
+        page.get_by_role("button", name="查看正式章节").click()
         expect(directory).to_have_count(6)
         assert not errors, errors
         browser.close()

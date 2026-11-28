@@ -434,7 +434,7 @@
   function sourceLink(source) {
     const asPage = /^(?:page:|第\s*)(\d+)(?:\s*页)?$/.exec(source.location || '');
     const locationLabel = asPage ? 'PDF 第 ' + asPage[1] + ' 页' : source.location;
-    const label = [...new Set([grades[source.grade], locationLabel].filter(Boolean))].join(' · ');
+    const label = [...new Set([grades[source.grade], locationLabel, source.support].filter(Boolean))].join(' · ');
     const manuscript = source.url?.startsWith('/api/manuscript-imports/');
     const internal = manuscript || (source.url?.startsWith('/api/projects/') && source.url.endsWith('/pdf'));
     if (!internal && !/^https?:\/\//i.test(source.source_url || '')) {
@@ -488,8 +488,8 @@
     content.append(sourceSection('稿件用法', manuscript, item, '此候选暂无可展示的稿件引文。'),
       sourceSection('参考文献表述', literature, item, '当前比对结果未返回可核对的文献原句。'));
     if (metadata.length) content.append(sourceSection('书目线索', metadata, item, ''));
-    content.append(title('判断理由', [node('p', item.stateKey === 'supported'
-      ? '当前比对在可读文献中找到了对应表述。请核对上下文后决定是否收录。' : item.sublabel + '。')]));
+    content.append(title('判断理由', [node('p', item.reason || (item.stateKey === 'supported'
+      ? '当前比对在可读文献中找到了对应表述。请核对上下文后决定是否收录。' : item.sublabel + '。'))]));
     if (state.preview.read_only || readOnly(project())) return;
     actions.append(button('排除', () => exclude(item), 'tl-link'));
     if (state.compareError || state.comparing) return;
@@ -635,6 +635,7 @@
     const name = field('术语', item?.term);
     const meaning = field('定义', item?.definition, 'textarea');
     const aliases = field('别名', item?.aliases);
+    aliases.input.placeholder = '多个别名用逗号分隔';
     function values() {
       const term = name.input.value.trim();
       if (!term) throw new Error('请输入术语名称。');
@@ -667,15 +668,9 @@
       const values = editor.values();
       let saved;
       if (domain) {
-        if (item) {
-          saved = await post(domainPath(domain.id) + '/terms/' + encodeURIComponent(item.id),
-            {...values, expected_version: item.version, request_id: requestId}, 'PUT');
-        } else {
-          const latest = await pp.api(domainPath(domain.id) + '/terms');
-          if (view !== state) return;
-          if (latest.some(entry => closestName(entry.term, values.term))) throw new Error('领域已有同名术语，请编辑现有条目。');
-          await post(domainPath(domain.id) + '/resources', {resource_type: 'term', title: values.term, content: values.definition});
-        }
+        const path = domainPath(domain.id) + '/terms' + (item ? '/' + encodeURIComponent(item.id) : '');
+        saved = await post(path, {...values, expected_version: item?.version ?? domain.version, request_id: requestId},
+          item ? 'PUT' : 'POST');
       } else if (item) {
         saved = await post(apiPath(view.pid) + '/terms/' + encodeURIComponent(item.id),
           {...values, expected_version: item.version, request_id: requestId}, 'PUT');
@@ -685,8 +680,12 @@
       if (view !== state) return;
       popup.close();
       if (domain) {
-        if (saved) view.selected = saved.id;
+        view.domainVersion = null;
         await refreshDomains(view);
+        if (saved && view === state && view.domainId === domain.id && view.domainTab === 'published') {
+          view.selected = saved.id;
+          renderList();
+        }
       }
       else {
         await pp.refreshResourceLists();
@@ -697,17 +696,24 @@
       }
       if (view === state) say('已保存术语。');
     });
-    const fields = domain && !item ? editor.fields.slice(0, 2) : editor.fields;
-    showDialog(item ? (domain ? '修改领域术语' : '修改论文术语') : (domain ? '添加领域术语' : '添加术语'), [...fields, save]);
+    showDialog(item ? (domain ? '修改领域术语' : '修改论文术语') : (domain ? '添加领域术语' : '添加术语'), [...editor.fields, save]);
   }
 
   function adoptedDetail(item, content, actions) {
     const fromDomain = item.source_domain_version;
-    content.append(title('定义', [node('p', item.definition || '定义待补。')]),
+    const definition = title('定义', [node('p', item.definition || '定义待补。')]);
+    content.append(definition,
       title('来源与版本', [node('p', fromDomain ? '从领域库 v' + fromDomain + ' 复制，当前为论文术语 v' + item.version + '。'
         : item.source_project_id ? '来源论文 ' + item.source_project_id + '，当前为论文术语 v' + item.version + '。'
           : '当前论文术语 v' + item.version + '。')]));
     actions.append(button('术语历史', () => tools.showHistory(state.pid, item.id)));
+    pp.api(apiPath(state.pid) + '/terminology/comparison/' + encodeURIComponent(item.id) + '/history').then(history => {
+      const current = history.versions.find(entry => entry.version === item.version);
+      if (definition.isConnected && current) {
+        const notes = new Set(current.sources.map(source => source.field_note).filter(Boolean));
+        for (const note of notes) definition.append(node('p', note));
+      }
+    }).catch(() => {});
     if (!readOnly(project())) actions.append(button('修改术语', () => editTerm(item)));
     if (project().domain_id && !readOnly(project()))
       actions.append(button('提交领域复核', () => submitForDomain(item), 'primary'));
@@ -868,7 +874,7 @@
     if (current) content.append(title('领域当前定义', [node('p', current.definition || '定义待补。')]));
     if (item.sourceReadOnly || state.loadingDomain || state.domainData.version !== domain.version) return;
     actions.append(button('拒绝建议', () => decideReview(item, domain, current, false)),
-      button('修改并发布', () => decideReview(item, domain, current, true), 'primary'));
+      button('复核并发布', () => decideReview(item, domain, current, true), 'primary'));
   }
 
   function referenceReviewDetail(item, content, actions) {

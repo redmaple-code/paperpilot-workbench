@@ -176,6 +176,26 @@ def list_references(conn: sqlite3.Connection, query: str = "", *, limit: int = 2
     return {"items": items, "total": int(total), "limit": limit, "offset": offset}
 
 
+def project_references(conn, project_id):
+    refs = [dict(x) for x in conn.execute("SELECT * FROM refs WHERE project_id=? ORDER BY cite_key", (project_id,))]
+    library_refs = []
+    for row in conn.execute(
+        "SELECT reference_id,reference_version,cite_key,citation_snapshot_json,link_status FROM project_reference_links WHERE project_id=? AND link_status IN ('linked','update_available','merged_source') ORDER BY cite_key",
+        (project_id,),
+    ):
+        snapshot = json.loads(row["citation_snapshot_json"] or "{}")
+        library_refs.append({
+            "id": row["reference_id"], "cite_key": row["cite_key"],
+            "title": snapshot.get("title", ""), "authors": snapshot.get("authors", ""),
+            "year": snapshot.get("year", ""), "bibtex": snapshot.get("bibtex", ""),
+            "source_project_id": "", "source_resource_id": row["reference_id"],
+            "reference_version": row["reference_version"],
+            "full_text_presence": snapshot.get("full_text_presence", "metadata_only"),
+            "confidence": snapshot.get("confidence", "lowered"), "link_status": row["link_status"],
+        })
+    return refs + library_refs
+
+
 def read_reference(conn: sqlite3.Connection, reference_id: str) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM reference_records WHERE id=?", (reference_id,)).fetchone()
     if row is None:
@@ -433,3 +453,20 @@ def confirm_draft(
     )
     conn.execute("UPDATE reference_drafts SET status='confirmed',confirmed_at=?,confirmation_request_id=?,confirmation_json=? WHERE id=?", (_now(), request_id, decision_json, draft_id))
     return {"draft_id": draft_id, "status": "confirmed", "decision": "create", "reference": created, "possible_duplicates": duplicates}
+
+
+def agent_entries(conn, project_id):
+    from paperpilot.services.agent_conversations import fingerprint
+    return [{"id":item["id"], "version":item.get("reference_version") or fingerprint(item),
+             **{key:item.get(key,"") for key in ("cite_key","title","authors","year","full_text_presence")}}
+            for item in project_references(conn, project_id)]
+
+
+def agent_bibliography(conn, scope):
+    return agent_entries(conn, scope.project_id)
+
+
+def validate_agent_reference(conn, project_id, ref):
+    if not any(item["id"] == ref["id"] and item["version"] == ref.get("version")
+               and item["cite_key"] == ref.get("cite_key", item["cite_key"]) for item in agent_entries(conn, project_id)):
+        raise ProjectServiceError(409, "stale_version", "文献引用已变化或不属于当前论文，请重新预检。")

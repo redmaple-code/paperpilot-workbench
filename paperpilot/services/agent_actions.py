@@ -3,19 +3,31 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timezone
+from paperpilot.services import agent_module_context
 from paperpilot.services.project_errors import ProjectServiceError
 
-OPERATIONS = {"outline", "logic", "term", "corpus", "reference", "oa", "research", "planning", "structure_outline"}
-KINDS = {"outline": "outline_proposal", "logic": "logic_proposal", "term": "term_proposal",
-         "corpus": "term_proposal", "reference": "reference_candidate", "oa": "reference_candidate", "research": "research_candidate", "planning": "planning_proposal"}
-TITLES = {"outline": "大纲修改提案", "logic": "逻辑图修改提案", "term": "术语候选", "corpus": "语料候选",
-          "reference": "参考文献交接", "oa": "公开全文导入", "research": "阶段研究候选", "planning": "待讨论的论文方案"}
+KINDS = {}
+TITLES = {}
+# The host tool schema keeps this list by reference while startup installs modules.
+OPERATIONS = []
+SOURCE_VALIDATORS = {}
 
 
-KINDS["structure_outline"] = "outline_proposal"
-TITLES["structure_outline"] = "Traceify 章节与目标提案"
+def register_operation(adapters, name, *, title, preview, apply, kind="module_proposal", resource_kind=None,
+                       validate_scope=None, after_commit=None, record_result=None):
+    """Install a review operation at startup. Only its owner can supply the writer."""
+    if name in adapters or name in OPERATIONS or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name):
+        raise ValueError("duplicate_or_invalid_review_operation")
+    if not title or not kind or not callable(preview) or not callable(apply):
+        raise ValueError("invalid_review_adapter")
+    adapters[name] = {"preview": preview, "apply": apply, "resource_kind": resource_kind or name,
+                      "validate_scope": validate_scope, "after_commit": after_commit, "record_result": record_result}
+    KINDS[name], TITLES[name] = kind, title
+    OPERATIONS.append(name)
+    OPERATIONS.sort()
 
 
 def compact(value):
@@ -65,14 +77,18 @@ def require_writable(conn, project_id):
 
 def sources_current(conn, project_id, sources):
     for source in sources:
-        if not isinstance(source, dict) or source.get("kind") != "corpus" or not source.get("id"):
-            raise ProjectServiceError(422, "invalid_source", "来源必须是当前论文中已授权语料的稳定编号。")
-        row = conn.execute("SELECT s.* FROM corpus_source_versions s JOIN corpus c ON c.id=s.corpus_id WHERE c.id=? AND c.project_id=? ORDER BY s.version DESC LIMIT 1",
-                           (source["id"], project_id)).fetchone()
-        if not row or row["permission_state"] != "authorized" or row["status"] != "active":
-            raise ProjectServiceError(403, "access_denied", "来源不存在或已撤权，原候选保留，请重新选择来源。")
-        if source.get("version") != row["version"]:
-            raise ProjectServiceError(409, "stale_version", "来源已更新，请核对后重新生成提案。")
+        if not isinstance(source, dict) or not isinstance(source.get("kind"), str) or not source.get("id"):
+            raise ProjectServiceError(422, "invalid_source", "请指定来源所属模块与对象编号。")
+        validate = SOURCE_VALIDATORS.get(source["kind"])
+        if not validate:
+            raise ProjectServiceError(422, "invalid_source", "该来源类型尚未注册。")
+        validate(conn, project_id, source)
+
+
+def register_source(kind, validate):
+    if not kind or kind in SOURCE_VALIDATORS or not callable(validate):
+        raise ValueError("invalid_or_duplicate_source_owner")
+    SOURCE_VALIDATORS[kind] = validate
 
 
 def read(conn, project_id, action_id):
@@ -83,9 +99,9 @@ def read(conn, project_id, action_id):
 
 
 def card(row):
-    value = {"schema_version": 1, "id": row["id"], "kind": KINDS[row["operation"]], "project_id": row["project_id"],
+    value = {"schema_version": 1, "id": row["id"], "kind": KINDS.get(row["operation"], "module_proposal"), "project_id": row["project_id"],
             "conversation_id": row["conversation_id"], "run_id": row["run_id"], "status": row["status"],
-            "title": TITLES[row["operation"]], "summary": "请审阅目标和差异，再明确应用。",
+            "title": TITLES.get(row["operation"], row["operation"]), "summary": "请审阅目标和差异，再明确应用。",
             "source_refs": json.loads(row["sources_json"]), "target": {"kind": row["operation"]},
             "base_version": row["base_version"], "limitations": ["候选不等于已确认事实；正文插入不等于文件保存。"],
             "actions": ["preview", "apply", "reject"], "payload": json.loads(row["payload_json"])}
@@ -110,7 +126,6 @@ def conversation_note(conn, row, text, cards=None):
 
 
 def create(conn, project_id, data, adapters):
-    from paperpilot.services import innovation_points
     require_writable(conn, project_id)
     for key, table in [("run_id", "agent_runs"), ("conversation_id", "agent_conversations")]:
         if not data.get(key):
@@ -120,7 +135,7 @@ def create(conn, project_id, data, adapters):
         if not owner or owner[0] != project_id:
             raise ProjectServiceError(404, "resource_not_found", "运行或会话不属于当前论文。")
     if data.get("run_id"):
-        run = conn.execute("SELECT conversation_id,input_json FROM agent_runs WHERE id=?", (data["run_id"],)).fetchone()
+        run = conn.execute("SELECT conversation_id FROM agent_runs WHERE id=?", (data["run_id"],)).fetchone()
         if (run["conversation_id"] or "") != data.get("conversation_id", ""):
             raise ProjectServiceError(409, "target_changed", "运行与提案会话不一致；未创建提案，请返回原会话。")
     op = data["operation"]
@@ -138,15 +153,14 @@ def create(conn, project_id, data, adapters):
             raise ProjectServiceError(409, "idempotency_key_reused", "请求编号已用于另一份提案。")
         return card(dict(prior))
     # Validate payload and version using a pure domain preview before recording a proposal.
+    used = agent_module_context.require_run_current(conn, project_id, data.get("run_id"), review_operation=op)
     adapters[op]["preview"](conn, project_id, data["payload"], data["base_version"], {})
     action_id = uuid.uuid4().hex
     conn.execute("INSERT INTO agent_actions(id,project_id,conversation_id,run_id,operation,base_version,payload_json,sources_json,status,request_id,input_fingerprint,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                  (action_id, project_id, data.get("conversation_id", ""), data.get("run_id", ""), op, data["base_version"], compact(data["payload"]), compact(data.get("source_refs", [])), "proposed", data["request_id"], fp, now(), now()))
-    if data.get("run_id") and op in {"outline", "logic", "planning"}:
-        refs = json.loads(run["input_json"]).get("_context_manifest", {}).get("innovation_refs", [])
-        if not innovation_points.references_current(conn, project_id, refs):
-            raise ProjectServiceError(409, "innovation_context_stale", "创新点已修订，请重新生成此提案。")
-        innovation_points.record_usage(conn, project_id, refs, "agent_action", action_id, data["base_version"], TITLES[op])
+    if data.get("run_id"):
+        agent_module_context.remember_candidates(conn, data["run_id"], [{"id": action_id}])
+        agent_module_context.record_usage(conn, project_id, used, "agent_action", action_id, data["base_version"], TITLES[op])
     stored = read(conn, project_id, action_id)
     result = card(stored)
     conversation_note(conn, stored, "已创建可审阅提案；尚未修改领域内容。", [result])
@@ -154,15 +168,14 @@ def create(conn, project_id, data, adapters):
 
 
 def preview(conn, project_id, action_id, selection, adapters):
-    from paperpilot.services import innovation_points
     require_writable(conn, project_id)
     row = read(conn, project_id, action_id)
     if row["status"] in {"applied", "rejected"}:
         raise ProjectServiceError(409, "action_closed", "此候选已有明确处理结果。")
+    if row["operation"] not in adapters:
+        raise ProjectServiceError(409, "review_module_unavailable", "该候选所属模块当前不可用。")
+    agent_module_context.require_run_current(conn, project_id, row["run_id"], action_id, review_operation=row["operation"])
     sources_current(conn, project_id, json.loads(row["sources_json"]))
-    refs = innovation_points.usage_references(conn, project_id, "agent_action", action_id)
-    if not innovation_points.references_current(conn, project_id, refs):
-        raise ProjectServiceError(409, "innovation_context_stale", "创新点已修订，请重新生成此提案。")
     result = adapters[row["operation"]]["preview"](conn, project_id, json.loads(row["payload_json"]), row["base_version"], selection)
     value = {"action_id": action_id, "target": row["operation"], "base_version": row["base_version"],
              "diff": result, "selection": selection, "cost": "无额外模型调用"}
@@ -173,7 +186,6 @@ def preview(conn, project_id, action_id, selection, adapters):
 
 
 def apply(conn, project_id, action_id, data, adapters):
-    from paperpilot.services import innovation_points
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     require_writable(conn, project_id)
@@ -190,10 +202,10 @@ def apply(conn, project_id, action_id, data, adapters):
         raise ProjectServiceError(409, "preview_stale", "预览已变化，请重新核对目标与差异。")
     if data["expected_version"] != row["base_version"]:
         raise ProjectServiceError(409, "stale_version", "应用版本与候选不一致。")
+    if row["operation"] not in adapters:
+        raise ProjectServiceError(409, "review_module_unavailable", "该候选所属模块当前不可用。")
+    used = agent_module_context.require_run_current(conn, project_id, row["run_id"], action_id, review_operation=row["operation"])
     sources_current(conn, project_id, json.loads(row["sources_json"]))
-    refs = innovation_points.usage_references(conn, project_id, "agent_action", action_id)
-    if not innovation_points.references_current(conn, project_id, refs):
-        raise ProjectServiceError(409, "innovation_context_stale", "创新点已修订，请重新生成此提案。")
     payload = json.loads(row["payload_json"])
     saved_preview = json.loads(row["preview_json"])
     selection = saved_preview["selection"]
@@ -203,10 +215,13 @@ def apply(conn, project_id, action_id, data, adapters):
     if digest({"action": row["input_fingerprint"], "preview": current_preview}) != row["preview_fingerprint"]:
         raise ProjectServiceError(409, "preview_stale", "来源或差异在预览后发生变化，请重新查看预览；原候选保留。")
     result = adapter["apply"](conn, project_id, payload, row["base_version"], selection, data["request_id"])
-    kind = "outline" if row["operation"] == "structure_outline" else row["operation"]
-    if result.get("version") is not None:
-        innovation_points.record_usage(conn, project_id, refs, kind, str(result["version"]), result["version"], TITLES[row["operation"]])
-    event = {"project_id": project_id, "kind": kind, "version": result.get("version"), "origin": "agent_action", "request_id": data["request_id"]}
+    kind = adapter.get("resource_kind", row["operation"])
+    if adapter.get("record_result"):
+        adapter["record_result"](conn, project_id, ("agent_action", action_id, row["base_version"]), result, used)
+    elif result.get("version") is not None:
+        agent_module_context.record_usage(conn, project_id, used, kind, str(result.get("id") or result["version"]),
+                                          result["version"], TITLES[row["operation"]])
+    event = {"project_id": project_id, "kind": kind, "operation": row["operation"], "version": result.get("version"), "origin": "agent_action", "request_id": data["request_id"]}
     response = {"ok": True, "status": "applied", "action_id": action_id, "result": result, "event": event}
     conn.execute("UPDATE agent_actions SET status='applied',updated_at=? WHERE id=?", (now(), action_id))
     conn.execute("INSERT INTO agent_action_events(project_id,action_id,event_type,payload_json,created_at) VALUES(?,?,?,?,?)", (project_id, action_id, "action_applied", compact(response), now()))

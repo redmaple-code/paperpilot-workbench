@@ -129,12 +129,29 @@ def _fingerprint(name: str, args: dict) -> str:
     return hashlib.sha256((name + json.dumps(args, ensure_ascii=False, sort_keys=True)).encode()).hexdigest()
 
 
+def outline_discussion_tools(state: dict) -> tuple[str, ...]:
+    if state.get('structure_workspace_id'):
+        return ('traceify_context', 'traceify_read_segments')
+    return ('read_outline', 'read_stage')
+
+
 def call_tool(state: dict, name: str, args: dict, *, context: dict | None = None) -> dict:
     """Execute one tool call. Never raises: failures come back as ok:false."""
     started = time.time()
     tool = REGISTRY.get(name)
     if tool is None:
         return _result(False, error_code="unknown_tool", error=f"工具 {name} 未注册", started=started)
+    from paperpilot.services import agent_task_profiles
+    try:
+        profiles = agent_task_profiles.for_state(state)
+    except ProjectServiceError as error:
+        return _result(False, error_code=error.code, error=error.message, started=started)
+    from paperpilot.services import agent_policies
+    if name not in agent_policies.tool_names(state, (name,)):
+        code = "discussion_read_only" if state.get("structure_mode")=="discussion" else "task_tool_out_of_scope"
+        return _result(False, error_code=code, error="此工具不在本次专项授权范围。", started=started)
+    if not agent_task_profiles.tool_allowed(profiles, name):
+        return _result(False, error_code="task_tool_out_of_scope", error="此工具不在本次任务的授权范围。", started=started)
 
     counters = state.setdefault("_tool_calls", {})
     breakers = state.setdefault("_breakers", {})
@@ -192,6 +209,10 @@ def call_tool(state: dict, name: str, args: dict, *, context: dict | None = None
         open_until = time.time() + tool.breaker_open_ms / 1000 if fails >= tool.breaker_threshold else 0
         breakers[name] = {"fails": fails, "open_until": open_until}
 
+    if ok and payload.get("read_refs") and context and context.get("run_id"):
+        from paperpilot.services import agent_module_context
+        with context["conn"] as conn:
+            agent_module_context.remember_reads(conn, context["run_id"], payload["read_refs"])
     text, truncated = _truncate(json.dumps(payload, ensure_ascii=False, default=str), tool.result_cap)
     result = _result(ok, data=payload if not truncated else {"preview": text},
                      error_code=error_code if not ok else "", error=payload.get("error", ""),
@@ -351,72 +372,52 @@ def _tool_read_knowledge(args: dict, context: dict) -> dict:
     words = keywords(query)
 
     if kind == "outline":
-        row = conn.execute("SELECT content FROM outline WHERE project_id=?", (project_id,)).fetchone()
-        text = (row["content"] if row else "") or ""
-        return {"ok": True, "items": [{"kind": "outline", "content": text[:4000]}], "total": 1}
-
+        graph = _tool_read_outline({}, context)
+        return {"ok":True, "items":[{"kind":"outline", "id":project_id, "version":graph["version"],
+                                     "content":graph.get("plain_text",""), "nodes":graph.get("nodes",[])}], "total":1, "read_refs":graph['read_refs']}
     if kind == "corpus":
-        rows = conn.execute(
-            "SELECT c.title, k.content, k.corpus_id, k.chunk_index FROM corpus_index_chunks k "
-            "JOIN corpus c ON c.id=k.corpus_id WHERE c.project_id=? ORDER BY k.corpus_id, k.chunk_index",
-            (project_id,)).fetchall()
-        scored = []
-        for row in rows:
-            text = row["content"] or ""
-            score = len(words & keywords(text)) if words else 0
-            scored.append((score, {"kind": "corpus", "title": row["title"], "corpus_id": row["corpus_id"],
-                                   "chunk": row["chunk_index"], "content": text[:1200]}))
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        items = [item for _, item in scored[:limit]]
-        return {"ok": True, "items": items, "total": len(rows)}
+        from paperpilot.services import corpus_lifecycle
+        found = corpus_lifecycle.search_index(conn, project_id, query, limit=limit, allow_empty=True)
+        items = [{"kind":"corpus", "id":row["corpus_id"], "corpus_id":row["corpus_id"], "version":row["source_version"],
+                  "title":row["title"], "chunk":row["chunk_index"], "location":row["location"], "content":row["content"][:1200]}
+                 for row in found["results"]]
+        return {"ok":True, "items":items, "total":len(items)+found["omitted"], "authorized_only":True,
+                "read_refs":[{"kind":"corpus","id":item["id"],"version":item["version"]} for item in items]}
 
-    if kind == "terms":
-        rows = conn.execute("SELECT term, definition, aliases FROM terms WHERE project_id=?", (project_id,)).fetchall()
-        scored = []
-        for row in rows:
-            blob = f"{row['term']} {row['definition']} {row['aliases']}"
-            score = len(words & keywords(blob)) if words else 0
-            scored.append((score, {"kind": "term", "term": row["term"], "definition": row["definition"]}))
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        return {"ok": True, "items": [item for _, item in scored[:limit]], "total": len(rows)}
-
-    if kind == "refs":
-        rows = conn.execute("SELECT cite_key, title, authors, year FROM refs WHERE project_id=?", (project_id,)).fetchall()
-        scored = []
-        for row in rows:
-            blob = f"{row['title']} {row['authors']}"
-            score = len(words & keywords(blob)) if words else 0
-            scored.append((score, {"kind": "ref", "cite_key": row["cite_key"], "title": row["title"],
-                                   "authors": row["authors"], "year": row["year"]}))
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        return {"ok": True, "items": [item for _, item in scored[:limit]], "total": len(rows)}
+    if kind in ("terms", "refs"):
+        if kind == "terms":
+            from paperpilot.services import terminology
+            rows = [{"kind":"term", **row} for row in terminology.active_terms(conn, project_id)]
+        else:
+            from paperpilot.services import reference_library
+            rows = [{"kind":"ref", **item} for item in reference_library.agent_entries(conn, project_id)]
+        def relevance(item):
+            text = " ".join(str(item.get(key, "")) for key in ("term", "definition", "aliases", "title", "authors", "cite_key"))
+            return len(words & keywords(text))
+        items = sorted(rows, key=relevance, reverse=True)[:limit]
+        refs = [{key:item[key] for key in ("kind","id","version","cite_key") if key in item} for item in items]
+        return {"ok":True, "items":items, "total":len(rows), "read_refs":refs}
 
     if kind == "logic":
-        rows = conn.execute("SELECT kind, label, details FROM logic_nodes WHERE project_id=?", (project_id,)).fetchall()
+        from paperpilot.services import logic_graph
+        graph = logic_graph.read_graph(conn, project_id)
+        rows = graph['nodes']
         items = [{"kind": "logic", "node_kind": row["kind"], "label": row["label"], "details": row["details"]}
                  for row in rows[:limit]]
-        return {"ok": True, "items": items, "total": len(rows)}
+        return {"ok": True, "items": items, "total": len(rows), "read_refs":[graph_reference('logic', project_id, graph)]}
 
     return {"ok": False, "error_code": "invalid_args",
             "error": "kind 必须是 corpus/terms/refs/outline/logic 之一"}
 
 
 def _tool_read_stage(args: dict, context: dict) -> dict:
-    from paperpilot.services.plan_state import plan_from_snapshot
-    from paperpilot.services.workflow import current_snapshot
-
-    conn = context.get("conn")
-    project_id = context.get("project_id")
-    if conn is None or not project_id:
+    from paperpilot.services import agent_policies, workflow
+    conn, pid = context.get("conn"), context.get("project_id")
+    if conn is None or not pid:
         return {"ok": False, "error_code": "invalid_args", "error": "缺少项目上下文"}
     stage_id = str(args.get("stage_id") or context.get("stage_id") or "")
-    snapshot = current_snapshot(conn, project_id)
-    plan = plan_from_snapshot(snapshot)
-    stage = next((item for item in plan["stages"] if item["id"] == stage_id), None)
-    if stage is None:
-        return {"ok": False, "error_code": "invalid_args", "error": "阶段不存在"}
-    return {"ok": True, "stage_id": stage_id, "status": stage.get("status"),
-            "fields": stage.get("fields") or {}, "source_refs": stage.get("source_refs") or []}
+    policies = agent_policies.active(context.get("state") or {})
+    return workflow.agent_stage(conn, pid, stage_id, include_draft=any(p.draft_fields for p in policies))
 
 
 def _tool_check_duplication(args: dict, context: dict) -> dict:
@@ -504,7 +505,7 @@ register(Tool(
 
 register(Tool(
     name="read_stage",
-    description="读取当前启动规划阶段已填写的字段与来源说明。只读。",
+    description="读取规划阶段的字段名、已确认目标与来源。研究讨论可以查看标明状态的草稿。",
     parameters={"type": "object", "properties": {
         "stage_id": {"type": "string", "description": "阶段编号，如 STAGE-01"}}},
     handler=_tool_read_stage, max_calls_per_run=4))
@@ -541,12 +542,12 @@ def _tool_write_draft(args: dict, context: dict) -> dict:
     selection = str(args.get("selection") or (context.get('target') or {}).get('selected_text') or "")[:4000]
     tone = str(args.get("tone") or "")
 
-    # Pull the project's own material first: a draft with no grounding collapses
-    # into bracket placeholders.
+    # Pre-contract callers keep the material selection used by their saved requests.
+    # The host injects bound module inputs at dispatch for current runs.
     material = []
     conn = context.get("conn")
     project_id = context.get("project_id")
-    if conn is not None and project_id:
+    if 'has_module_material' not in context and conn is not None and project_id:
         outline = _tool_read_knowledge({"kind": "outline"}, context)
         if outline.get("ok") and outline.get("items"):
             text = str(outline["items"][0].get("content", "")).strip()
@@ -557,7 +558,7 @@ def _tool_write_draft(args: dict, context: dict) -> dict:
             joined = "；".join("%s=%s" % (i.get("term"), i.get("definition")) for i in terms["items"][:10])
             if joined:
                 material.append("项目术语：" + joined)
-    if not material and not content.strip():
+    if not material and not context.get('has_module_material') and not content.strip():
         return {"ok": False, "error_code": "insufficient_material",
                 "error": "当前论文没有大纲、术语或正文可供依据；请先补充研究问题或大纲，或直接给出要点再让我扩写。"}
 
@@ -590,6 +591,19 @@ def _tool_write_draft(args: dict, context: dict) -> dict:
             "note": "草稿未写入文件；由作者决定是否采纳。"}
 
 
+def graph_reference(kind, pid, graph):
+    from paperpilot.services.agent_conversations import fingerprint
+    return {'kind':kind, 'id':pid, 'version':graph['version'], **({'digest':fingerprint(graph)} if not graph['version'] else {})}
+
+
+def validate_graph_source(reader):
+    def validate(conn, pid, ref):
+        expected = graph_reference(ref['kind'], pid, reader(conn, pid))
+        if any(ref.get(key) != value for key, value in expected.items()):
+            raise ProjectServiceError(409, 'stale_version', '所读的论文结构已变化，请重新预检。')
+    return validate
+
+
 def _tool_read_outline(args: dict, context: dict) -> dict:
     """Return the structured outline tree (or the plain-text outline)."""
     from paperpilot.services import outline as outline_service
@@ -598,13 +612,9 @@ def _tool_read_outline(args: dict, context: dict) -> dict:
     project_id = context.get("project_id")
     if conn is None or not project_id:
         return {"ok": False, "error_code": "invalid_args", "error": "缺少项目上下文"}
-    try:
-        graph = outline_service.read_outline(conn, project_id)
-    except Exception:  # noqa: BLE001 - legacy projects may have no structured outline
-        row = conn.execute("SELECT content FROM outline WHERE project_id=?", (project_id,)).fetchone()
-        text = (row["content"] if row else "") or ""
-        return {"ok": True, "version": 0, "nodes": [], "plain_text": text[:4000]}
+    graph = outline_service.read_outline(conn, project_id)
     return {"ok": True, "version": graph.get("version", 0),
+            "read_refs":[graph_reference('outline', project_id, graph)],
             "plain_text": str(graph.get('legacy_text') or '')[:4000],
             "truncated": len(str(graph.get('legacy_text') or ''))>4000,
             "nodes": [{"id": n.get("id"), "title": n.get("title"),

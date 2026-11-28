@@ -67,6 +67,38 @@ def test_full_result_is_saved_as_draft_with_multistep_evidence(client):
     assert all(n['review_state'] == 'pending' for n in accepted.json()['workspace']['graph']['nodes'])
 
 
+def test_editing_draft_preserves_inherited_reads_from_another_run(client):
+    from paperpilot.services import agent_module_context as inputs, agent_tools, workspace_catalog
+    pid, current = create_workspace(client)
+    wid = current["workspace"]["id"]
+    did = generated(client, pid, current)["draft_id"]
+    path = f"/api/projects/{pid}/structure-workspaces/{wid}/drafts/{did}"
+    record = client.get(path).json()
+    assert client.post(f"/api/projects/{pid}/terms", json={"term": "second-source", "definition": "v1"}).is_success
+    with app.db() as conn:
+        conn.execute("""INSERT INTO agent_runs(id,project_id,request_id,status,created_at,updated_at)
+            VALUES('earlier',?,'earlier','succeeded','now','now')""", (pid,))
+        refs = agent_tools._tool_read_knowledge({"kind": "terms"}, {"conn": conn, "project_id": pid})["read_refs"]
+        inputs.remember_reads(conn, "earlier", refs)
+        inputs.bind_artifact_run(conn, pid, ("structure_draft", did, record["version"]), "earlier")
+        links = workspace_catalog.artifact_links(conn, pid, "structure_draft", did, record["version"])
+    assert client.get(links["version_url"]).json()["version"] == record["version"]
+    edit = {"request_id": "manual-edit", "expected_draft_revision": record["version"], "workspace": record["workspace"]}
+    saved = client.put(path, json=edit)
+    assert saved.is_success, saved.text
+    assert client.put(path, json=edit).json() == saved.json()
+    another = generated(client, pid, current, run_id="later-draft")["draft_id"]
+    assert client.put(f"/api/projects/{pid}/structure-workspaces/{wid}/drafts/{another}", json=edit).status_code == 409
+    assert client.get(links["version_url"]).status_code == 409
+    with app.db() as conn:
+        conn.execute("UPDATE terms SET version=version+1 WHERE project_id=?", (pid,))
+    detail = client.get(path).json()
+    assert detail["module_review_required"] and detail["review_reason"]
+    refused = client.post(path + "/accept", json={"request_id": "after-edit", "expected_workspace_revision": current["version"],
+                          "source_hash": current["workspace"]["source"]["content_hash"]})
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == detail["review_code"]
+
+
 def test_bad_confidence_and_source_excerpt_are_refused(client):
     pid, current = create_workspace(client)
     value = copy.deepcopy(current['workspace'])
@@ -155,12 +187,15 @@ def test_saved_source_profile_is_in_preview_without_model_call(client):
 
 def test_agent_executes_skill_and_persists_full_result(client, monkeypatch):
     pid, current = create_workspace(client)
+    assert client.post(f'/api/projects/{pid}/terms', json={'term':'scope', 'definition':'TERM-371'}).is_success
     wid = current['workspace']['id']
     segments = [s['id'] for s in current['workspace']['source']['segments']]
     calls = []
+    term_definition = 'TERM-371'
     def model(*args, **kwargs):
         calls.append(kwargs)
         assert 'Traceify workflow' in json.dumps(kwargs['messages'], ensure_ascii=False)
+        assert term_definition in json.dumps(kwargs['messages'], ensure_ascii=False)
         offered = {tool['function']['name'] for tool in kwargs.get('tools', [])}
         assert 'traceify_record_result' in offered
         if len(calls) == 1:
@@ -192,6 +227,81 @@ def test_agent_executes_skill_and_persists_full_result(client, monkeypatch):
     assert status['drafts'], status
     assert client.get(base + '/drafts/' + status['drafts'][0]['id']).json()['state'] == 'ready'
     assert len(calls) <= 3
+    draft_id = status['drafts'][0]['id']
+    detail = client.get(base + '/drafts/' + draft_id).json()
+    assert any(item["id"] == "terms" and item["references"][0]["version"] == 1 for item in detail["module_inputs"])
+    accepted = client.post(base + '/drafts/' + draft_id + '/accept', json={
+        'request_id':'accept', 'expected_workspace_revision':1, 'source_hash':current['workspace']['source']['content_hash']})
+    assert accepted.is_success, accepted.text
+    term_definition = 'TERM-UPDATED'
+    with app.db() as conn:
+        conn.execute('UPDATE terms SET version=version+1,definition=? WHERE project_id=?', (term_definition, pid))
+    stale = client.post(base + '/outline-proposal', json={'request_id':'new-proposal'})
+    assert stale.status_code == 409 and stale.json()['detail']['code'] == 'module_context_stale'
+    # A fresh review of the committed workspace must remain possible after an input changes.
+    calls.clear()
+    fresh = client.post(base + '/generation/preview', json=payload)
+    assert fresh.is_success, fresh.text
+    rerun = client.post(base + '/generations', json={**payload, 'request_id':'generate-2',
+        'preview_fingerprint':fresh.json()['preview_fingerprint'], 'consent_to_send':True, 'possible_cost_confirmed':True})
+    assert rerun.is_success, rerun.text
+    from tests.test_agent_conversations import wait_run
+    assert wait_run(client, pid, rerun.json()['id'])['status'] == 'succeeded'
+    new_draft = client.get(base + '/generations/' + rerun.json()['id']).json()['drafts'][0]['id']
+    updated = client.post(base + '/drafts/' + new_draft + '/accept', json={'request_id':'accept-2',
+        'expected_workspace_revision':accepted.json()['version'], 'source_hash':current['workspace']['source']['content_hash']})
+    assert updated.is_success, updated.text
+    proposal = client.post(base + '/outline-proposal', json={'request_id':'review-new-materials'})
+    assert proposal.is_success, proposal.text
+
+
+def test_outline_topic_discusses_with_redmaple_without_writing_a_draft(client, monkeypatch):
+    from paperpilot.services import agent_tools, redmaple_runtime
+    from tests.test_agent_conversations import payload, wait_run
+
+    pid, current = create_workspace(client)
+    wid = current['workspace']['id']
+    agent = f'/api/projects/{pid}/agent'
+    workspace = client.post(agent + '/workspace', json={}).json()
+    outline = next(item for item in workspace['children'] if item['module_key'] == 'outline')
+    topic_response = client.post(agent + '/conversations', json={'title': '引言的论证', 'parent_id': outline['id']})
+    assert topic_response.status_code == 200, topic_response.text
+    topic = topic_response.json()
+
+    def model(*args, **kwargs):
+        assert {tool['function']['name'] for tool in kwargs['tools']} == {'traceify_context', 'traceify_read_segments'}
+        if any(message['role'] == 'tool' for message in kwargs['messages']):
+            return {'ok': True, 'content': '可以先讨论研究问题，再讨论验证边界。'}
+        return {'ok': True, 'content': '', 'tool_calls': [{
+            'id': 'outline-discussion-read', 'type': 'function', 'function': {
+                'name': 'traceify_context', 'arguments': json.dumps({'workspace_id': wid}),
+            },
+        }]}
+
+    monkeypatch.setattr(app, 'call_ai', model)
+    question = '引言应怎样组织研究问题和验证边界？'
+    response = client.post(agent + '/runs', json=payload(client, pid, topic['id'], question, structure_workspace_id=wid))
+    assert response.status_code == 200, response.text
+    run = wait_run(client, pid, response.json()['id'])
+    assert run['status'] == 'succeeded', run
+    assert any(e['kind'] == 'runtime_selected' and e['payload']['engine'] == redmaple_runtime.VERSION for e in run['events'])
+    assert any(e['kind'] == 'tool_completed' and e['payload']['tool'] == 'traceify_context' and e['payload']['ok'] for e in run['events'])
+
+    messages = client.get(f"{agent}/conversations/{topic['id']}/messages?tail=true").json()['messages']
+    assert [message['role'] for message in messages] == ['user', 'assistant']
+    assert messages[0]['text'] == question and messages[1]['run_id'] == run['id']
+    assert '验证边界' in messages[1]['text'] and not messages[1]['cards']
+    assert not client.get(f"{agent}/conversations/{outline['id']}/messages").json()['messages']
+    assert topic['id'] in {item['id'] for item in client.get(agent + '/workspace').json()['other_conversations']}
+
+    with app.db() as conn:
+        row = conn.execute('SELECT input_json FROM agent_runs WHERE id=?', (run['id'],)).fetchone()
+        stored_input = json.loads(row['input_json'])
+        assert stored_input['structure_mode'] == 'discussion'
+        blocked = agent_tools.call_tool(stored_input, 'traceify_record_result', {'workspace_id': wid})
+        assert not blocked['ok'] and blocked['error_code'] == 'discussion_read_only'
+        assert not conn.execute('SELECT id FROM structure_drafts WHERE workspace_id=?', (wid,)).fetchone()
+    assert client.get(f'/api/projects/{pid}/structure-workspaces/{wid}').json()['version'] == current['version']
 
 
 def test_import_file_preview_preserves_utf8_text(client):

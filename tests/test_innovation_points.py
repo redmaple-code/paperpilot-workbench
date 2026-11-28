@@ -3,12 +3,16 @@ import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+
 import app
-from paperpilot.services import innovation_points, outline_suggestions, structure_tools
+from paperpilot.services import agent_actions, innovation_points, outline_suggestions, structure_tools
 from paperpilot.services.context import build_ai_context_snapshot, context_snapshot_current
+from paperpilot.services.project_errors import ProjectServiceError
 from paperpilot.services.workflow import workflow_projection
 from tests.test_manuscript_import import URL as IMPORT_URL, new as new_import, upload
 from tests.test_agent_conversations import payload as agent_payload, wait_run
+from tests.provider_fixtures import innovation_agent_fixture
 
 
 def paper(client, name="创新点隔离测试"):
@@ -120,7 +124,8 @@ def test_adopted_manuscript_and_research_candidate_stay_in_review(client):
     assert client.post(path(another) + "/extractions/preview", json=source).status_code == 404
     with app.db() as conn:
         card = innovation_points._propose({"claim": "来自研究讨论的候选"}, {
-            "conn": conn, "project_id": project, "state": {"instruction": "梳理论文创新点候选"}})["cards"][0]
+            "conn": conn, "project_id": project,
+            "state": {"instruction": "梳理论文创新点候选", "_innovation_task": True}})["cards"][0]
     before = ok(client.get(path(project)))
     assert before["primary"] is None and before["drafts"][0]["point_id"] == card["id"]
     assert not ok(client.get(path(project) + "/" + card["id"]))["active"]
@@ -151,16 +156,19 @@ def test_support_references_render_status_and_reject_cross_project(client):
 
 def test_paper_chat_proposes_an_author_reviewable_point(client, monkeypatch):
     project = paper(client)
+    root_project = f"/api/projects/{project}"
+    ok(client.put(root_project + "/files", json={"path": "main.tex", "base_version": 1,
+                                                "content": "\\section{Method}\n本文提出局部传感器。"}))
+    graph = ok(client.get(root_project + "/outline/structured"))
+    ok(client.post(root_project + "/outline/nodes", json={"command": "create", "base_version": graph["version"], "request_id": uuid.uuid4().hex,
+                                                          "node": {"title": "引言", "purpose": "解释现有方法的局限"}}))
     root = f"/api/projects/{project}/agent"
     conversation = ok(client.post(root + "/workspace", json={}))["root"]["id"]
 
     def model(*args, **kwargs):
-        if any(item.get("role") == "tool" for item in kwargs["messages"]):
-            return {"ok": True, "content": "候选已保存，请回看原文与适用范围。", "usage": {"total_tokens": 80}}
-        return {"ok": True, "content": "", "tool_calls": [{
-            "id": "innovation-proposal", "type": "function", "function": {
-                "name": "propose_innovation", "arguments": json.dumps({"claim": "可复查的研究创新主张", "scope": "给定输入范围"})
-            }}], "usage": {"total_tokens": 80}}
+        names = {tool["function"]["name"] for tool in kwargs["tools"]}
+        assert {"read_innovation_context", "propose_innovation"} <= names
+        return innovation_agent_fixture(kwargs["messages"])
 
     monkeypatch.setattr(app, "call_ai", model)
     response = client.post(root + "/runs", json=agent_payload(client, project, conversation, "梳理这篇论文的创新点候选"))
@@ -170,8 +178,133 @@ def test_paper_chat_proposes_an_author_reviewable_point(client, monkeypatch):
     overview = ok(client.get(path(project)))
     assert overview["primary"] is None and len(overview["drafts"]) == 1
     entry = overview["drafts"][0]
-    assert entry["draft"]["claim"] == "可复查的研究创新主张"
+    assert entry["draft"]["claim"].startswith("通过局部传感器")
+    assert finished["result"]["context_manifest"]["innovation_sources"]
+    assert not finished["result"]["context_manifest"].get("innovation_refs")
+    detail = ok(client.get(path(project) + "/" + entry["point_id"]))
+    assert detail["draft"]["source"]["excerpt"] == "本文提出局部传感器。"
+    assert detail["draft"]["suggested_role"] == "secondary"
+    assert detail["draft"]["support"][0]["targets"][0]["label"] == "引言"
+    assert finished["result"]["cards"][0]["id"] == entry["point_id"]
+    preview = ok(client.post(root + "/preview", json={"conversation_id": conversation,
+                                                     "instruction": "请修改摘要，突出创新点。"}))
+    assert not preview["context_manifest"].get("innovation_sources")
+    assert not preview["context_manifest"].get("innovation_refs")
+    audit = ok(client.post(root + "/preview", json={"conversation_id": conversation,
+                                                   "instruction": "检查文章结构是否围绕创新点展开。"}))
+    assert audit["context_manifest"]["innovation_sources"] and audit["authorization_required"] is False
+    assert not innovation_points.proposal_requested("请核对现有创新点候选。")
     assert ok(confirm(client, project, entry, 0))["active"]["version"] == 1
+
+
+@pytest.mark.parametrize("changed", ["file", "work"])
+def test_candidate_keeps_secondary_reads_through_save_relocation_and_restart(client, monkeypatch, changed):
+    project = paper(client)
+    api = f"/api/projects/{project}"
+    for name, version in (("main.tex", 1), ("limits.md", 0)):
+        ok(client.put(api + "/files", json={"path": name, "base_version": version,
+            "content": "本文提出可复核的局部传感器方法，适用范围须以实验界定。"}))
+    conversation = ok(client.post(api + "/agent/workspace", json={}))["root"]["id"]
+    work_read = {"section": "dependencies", "kind": "work"}
+    file_read = {"section": "material", "kind": "file", "id": "limits.md"}
+    reads = [{"section": "material", "kind": "file", "id": "main.tex"}, file_read if changed == "file" else work_read]
+    observations = []
+
+    def model(*args, **kwargs):
+        replies = [json.loads(msg["content"])["data"] for msg in kwargs["messages"] if msg["role"] == "tool"]
+        if len(replies) < len(reads):
+            name, arguments = "read_innovation_context", reads[len(replies)]
+        elif len(replies) == len(reads):
+            first, other = [reply["items"][0] for reply in replies]
+            observations.append(other)
+            name, arguments = "propose_innovation", {"claim": "限定实验范围的传感器方法",
+                "source": {k: first[k] for k in ("kind", "id", "anchor", "offset", "fingerprint")}}
+        else:
+            return {"ok": True, "content": "候选待审。", "usage": {"total_tokens": 25}}
+        return {"ok": True, "content": "", "usage": {"total_tokens": 25}, "tool_calls": [{
+            "type": "function", "id": f"read-{len(replies)}",
+            "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}}]}
+
+    monkeypatch.setattr(app, "call_ai", model)
+    run = ok(client.post(api + "/agent/runs", json=agent_payload(client, project, conversation, "梳理并保存创新点候选")))
+    assert wait_run(client, project, run["id"])["status"] == "succeeded"
+    entry, = ok(client.get(path(project)))["drafts"]
+    pid = entry["point_id"]
+    entry = ok(command(client, project, "save_draft", point_id=pid, draft_revision=entry["draft_revision"],
+                       body={"claim": "经补充说明的传感器主张"}))
+    other, = observations
+    if changed == "file":
+        # Simulate an upgraded database with just the old candidate-to-run receipt.
+        with app.db() as conn:
+            conn.execute("DELETE FROM agent_artifact_runs WHERE project_id=? AND object_id=?", (project, pid))
+            assert conn.execute("SELECT 1 FROM agent_module_candidates WHERE candidate_id=? AND run_id=?", (pid, run["id"])).fetchone()
+        app.init_db()
+        ok(client.put(api + "/files", json={"path": other["id"], "base_version": other["version"], "content": "修正了实验范围。"}))
+    else:
+        ok(client.put(api + "/workflow/items/" + other["id"], json={"status": "done"}))
+    detail_url = path(project) + "/" + pid
+    detail = ok(client.get(detail_url))
+    assert detail["draft"]["source_status"] == "current" and detail["draft"]["module_review_required"]
+    assert confirm(client, project, entry, 0).json()["detail"]["code"] == "innovation_source_changed"
+    source = {"kind": "file", "id": "main.tex"}
+    preview = ok(client.post(path(project) + "/extractions/preview", json=source))
+    ok(client.post(path(project) + "/extractions", json={**source, "fingerprint": preview["fingerprint"],
+        "keys": [preview["candidates"][0]["key"]], "request_id": "relocate-ai", "point_id": pid,
+        "draft_revision": entry["draft_revision"]}))
+    relocated = ok(client.get(detail_url))
+    assert confirm(client, project, relocated, 0).status_code == 409
+    assert ok(client.get(path(project)))["primary"] is None
+    manual = ok(command(client, project, "save_draft", point_id=pid, draft_revision=relocated["draft_revision"],
+                        detach_source=True, body={"claim": "作者重新录入的限定性主张"}))
+    app.init_db()
+    assert not ok(client.get(detail_url))["draft"].get("module_review_required")
+    assert ok(confirm(client, project, manual, 0))["active"]["claim"] == "作者重新录入的限定性主张"
+
+
+def test_malformed_innovation_source_refs_raise_a_client_error(client):
+    project = paper(client)
+    directory = {"kind": "innovation_directory", "id": project, "section": "dependencies", "version": "0" * 64}
+    material = {"kind": "innovation_material", "id": "main.tex"}
+    invalid = [directory, directory | {"section": [], "items": []}, directory | {"items": [["work", "abc"]]},
+               directory | {"items": [["work", {}, "1"]]}, directory | {"items": [["work", "abc", []]]},
+               directory | {"items": [["file", "main.tex", 1]] * 17}, material,
+               material | {"source_kind": "file", "version": False, "fingerprint": "0" * 64},
+               material | {"source_kind": [], "version": 1, "fingerprint": "0" * 64}]
+    with app.db() as conn:
+        for ref in invalid:
+            with pytest.raises(ProjectServiceError) as error:
+                agent_actions.sources_current(conn, project, [ref])
+            assert (error.value.status_code, error.value.code) == (422, "invalid_source")
+
+
+def test_empty_innovation_directory_tracks_only_its_filtered_page(client):
+    from paperpilot.services import innovation_sources
+    project = paper(client)
+    with app.db() as conn:
+        items, _, ref = innovation_sources.directory_page(conn, project, "sources", "file", "appendix", 0)
+        assert not items
+    for name in ("unrelated.md", "appendix.tex"):
+        ok(client.put(f"/api/projects/{project}/files", json={"path": name, "base_version": 0, "content": "材料"}))
+        with app.db() as conn:
+            if name == "unrelated.md":
+                agent_actions.sources_current(conn, project, [ref])
+            else:
+                with pytest.raises(ProjectServiceError) as exc:
+                    agent_actions.sources_current(conn, project, [ref])
+                assert exc.value.code == "innovation_source_changed"
+
+
+def test_archived_innovation_is_read_only_from_both_entry_points(client):
+    project = paper(client)
+    pending = draft(client, project, "可回查的主张")
+    ok(client.put(f"/api/projects/{project}/archive"))
+    assert ok(client.get(path(project) + "/options"))["read_only"]
+    assert ok(client.get(path(project) + "/" + pending["point_id"]))["draft"]
+    assert confirm(client, project, pending, 0).status_code == 403
+    with app.db() as conn, pytest.raises(ProjectServiceError) as exc:
+        innovation_points._propose({"claim": "归档后的候选"}, {"conn": conn, "project_id": project,
+            "state": {"instruction": "梳理论文创新点候选", "_innovation_task": True}})
+    assert exc.value.code == "read_only"
 
 
 def test_downstream_omits_draft_and_old_plan_and_binds_confirmed_version(client):

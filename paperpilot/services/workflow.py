@@ -31,6 +31,22 @@ def current_snapshot(conn: sqlite3.Connection, project_id: str) -> dict[str, Any
     return parse_snapshot(row)
 
 
+def conversation_snapshot(conn, project_id):
+    """Old papers can discuss their existing material before adopting a planning workflow."""
+    try:
+        return current_snapshot(conn, project_id)
+    except ProjectServiceError as exc:
+        if exc.code != "workflow_missing":
+            raise
+        return {"project_id": project_id, "version": 0, "stage_outputs": {}}
+
+
+def branch_history(conn, project_id):
+    return [dict(row) for row in conn.execute("""
+        SELECT version,created_at,json_extract(stage_outputs_json,'$.startup_plan.branch_id') AS branch_id
+        FROM workflow_snapshots WHERE project_id=? ORDER BY version""", (project_id,))]
+
+
 def create_initial_workflow(conn: sqlite3.Connection, project_id: str, outline: str, stamp: str) -> None:
     # A new paper opens directly inside planning (STAGE-01, active), so the
     # workflow position and the plan position start out as the same thing.
@@ -84,6 +100,12 @@ def append_snapshot(
     return current_snapshot(conn, project_id)
 
 
+def list_work_items(conn, project_id):
+    return [dict(row) for row in conn.execute(
+        """SELECT id,resource_kind,title,status,created_at,updated_at FROM workflow_work_items
+           WHERE project_id=? ORDER BY created_at,resource_kind""", (project_id,))]
+
+
 def workflow_projection(conn: sqlite3.Connection, project_id: str) -> dict[str, Any]:
     current = current_snapshot(conn, project_id)
     history = [
@@ -97,13 +119,6 @@ def workflow_projection(conn: sqlite3.Connection, project_id: str) -> dict[str, 
         "SELECT id,state,workflow_version,mode_version,status,created_at FROM human_revision_modes WHERE project_id=? AND status='active'",
         (project_id,),
     ).fetchone()
-    work_items = [
-        dict(row)
-        for row in conn.execute(
-            "SELECT id,resource_kind,title,status,created_at,updated_at FROM workflow_work_items WHERE project_id=? ORDER BY created_at,resource_kind",
-            (project_id,),
-        )
-    ]
     status = current["stage_status"]
     startup = plan_state.projection_from_snapshot(current)
     allowed = {
@@ -121,7 +136,7 @@ def workflow_projection(conn: sqlite3.Connection, project_id: str) -> dict[str, 
         "phase": phase_of(current, startup),
         "allowed_actions": allowed,
         "human_revision_mode": dict(mode) if mode else None,
-        "work_items": work_items,
+        "work_items": list_work_items(conn, project_id),
         "history": history,
         "startup": startup,
     }
@@ -236,3 +251,51 @@ def invalidate_human_revision(conn: sqlite3.Connection, project_id: str) -> None
         "UPDATE human_revision_modes SET status='closed',exit_target='workflow_changed',updated_at=? WHERE project_id=? AND status='active'",
         (stamp, project_id),
     )
+
+
+def agent_plan(conn, scope):
+    snapshot = conversation_snapshot(conn, scope.project_id)
+    stages = plan_state.confirmed_context(plan_state.plan_from_snapshot(snapshot), include_innovation_candidate=False)
+    return [{"id":s["id"], "version":s["confirmed_workflow_version"], "title":s["title"], "fields":s["fields"]}
+            for s in stages]
+
+
+def agent_work_items(conn, scope):
+    return [dict(r) for r in conn.execute("""SELECT id,updated_at AS version,title,status,resource_kind
+        FROM workflow_work_items WHERE project_id=? ORDER BY id""", (scope.project_id,))]
+
+
+def register_agent_action(adapters):
+    from paperpilot.services import agent_actions, agent_domain_adapters
+    def preview(conn, pid, data, version, selection):
+        agent_domain_adapters.check_version(current_snapshot(conn, pid)["version"], version)
+        item = conn.execute("SELECT title,status,updated_at FROM workflow_work_items WHERE project_id=? AND id=?",
+                            (pid, data.get("item_id"))).fetchone()
+        if not item or data.get("status") not in ("pending", "done"):
+            raise ProjectServiceError(422, "invalid_work_item", "请选择本论文的工作项及目标状态。")
+        return {"item_id":data["item_id"], "title":item["title"], "before":item["status"],
+                "after":data["status"], "item_version":item["updated_at"]}
+    def apply(conn, pid, data, version, selection, request_id):
+        item = set_work_item_status(conn, pid, data["item_id"], data["status"])
+        return {"id":item["id"], "version":item["updated_at"], "status":item["status"]}
+    agent_actions.register_operation(adapters, "work_item", title="更新资源待办", preview=preview, apply=apply)
+
+def agent_stage(conn, project_id, stage_id, *, include_draft=False):
+    snapshot = conversation_snapshot(conn, project_id)
+    plan = plan_state.plan_from_snapshot(snapshot)
+    stage = next((item for item in plan["stages"] if item["id"] == stage_id), None)
+    if not stage:
+        raise ProjectServiceError(422, "invalid_stage", "阶段不存在。")
+    confirmed = next((item for item in plan_state.confirmed_context(plan, include_innovation_candidate=False)
+                      if item["id"] == stage_id), None)
+    visible = confirmed or (stage if include_draft else {})
+    return {"ok": True, "stage_id": stage_id, "status": stage["status"], "confirmed": bool(confirmed),
+            "field_names": list(stage["fields"]), "fields": visible.get("fields", {}), "source_refs": visible.get("source_refs", []),
+            "read_refs": [{"kind": "workflow_stage", "id": stage_id, "version": snapshot["version"]}]}
+
+
+def validate_agent_stage(conn, project_id, ref):
+    snapshot = conversation_snapshot(conn, project_id)
+    if ref.get("version") != snapshot["version"] or not any(
+            stage["id"] == ref["id"] for stage in plan_state.plan_from_snapshot(snapshot)["stages"]):
+        raise ProjectServiceError(409, "stale_version", "所读规划阶段已变化，请重新预检。")

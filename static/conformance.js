@@ -132,7 +132,30 @@
       const row = el("tr", item.gate_blocked ? "blocked" : "");
       row.appendChild(el("td", "", item.requirement_id + " " + item.title));
       row.appendChild(el("td", "", item.readiness));
-      row.appendChild(el("td", "", item.form_status + (item.form_version ? " v" + item.form_version : "")));
+      const form=el("td","",item.form_status+(item.form_version?" v"+item.form_version:""));
+      if(!item.form_id || item.form_status!=="confirmed"){
+        const manage=el("details"),title=el("summary","",item.form_id?"确认此版本":"创建形态表单");
+        const source=el("textarea"),note=el("input"),feedback=el("p"),button=el("button","",item.form_id?"核对并确认":"创建");
+        button.type="button";manage.append(title);
+        if(item.form_id){
+          manage.append(el("code","",item.product_form_sha256 || ""));
+          source.placeholder="逐行填写已确认此版本的来源记录编号";source.setAttribute("aria-label","确认来源");
+          note.placeholder="确认说明";note.setAttribute("aria-label","确认说明");manage.append(source,note);
+        }
+        button.onclick=async()=>{
+          const refs=source.value.split(/\n/).map(s=>s.trim()).filter(Boolean);
+          if(item.form_id && !refs.length){feedback.textContent="请填写确认来源。";return;}
+          button.disabled=true;
+          try {
+            const data=item.form_id?{form_id:item.form_id,expected_sha256:item.product_form_sha256,source_refs:refs,note:note.value}
+                                   :{requirement_id:item.requirement_id,force:false};
+            await api("/api/conformance/forms/"+(item.form_id?"confirm":"scaffold"),{method:"POST",body:JSON.stringify(data),headers:{"Content-Type":"application/json"}});
+            await load(false);
+          }catch(error){feedback.textContent=error.message;}finally{button.disabled=false;}
+        };
+        manage.append(button,feedback);form.append(manage);
+      }
+      row.appendChild(form);
       row.appendChild(el("td", "", item.package_present ? "有" : "无"));
       row.appendChild(el("td", "", item.stages.package_bound ? "是" : "否"));
       row.appendChild(el("td", "", item.ac_mapped + "/" + item.ac_count));

@@ -22,9 +22,8 @@ def policy(stage_id):
     return {**definition, "policy_version": POLICY_VERSION, "goal": GOALS[stage_id]}
 
 
-def manifest(project, stage, plan, instruction, innovations=None):
-    from paperpilot.services.innovation_points import attach
-    value = attach({"领域": project["domain"] or "未指定", "阶段": stage["id"],
+def manifest(project, stage, plan, instruction, *, has_contributions=False):
+    value = {"领域": project["domain"] or "未指定", "阶段": stage["id"],
             "研究问题": stage["fields"].get("research_question", ""),
             "目标": policy(stage["id"])["goal"], "作者草稿（未确认）": stage["fields"],
             "已确认前缀": confirmed_context(plan, include_innovation_candidate=False),
@@ -32,8 +31,8 @@ def manifest(project, stage, plan, instruction, innovations=None):
                 {"阶段": s["id"], "字段": {key: value for key, value in s["fields"].items() if key != "contribution"}}
                 for s in plan["stages"] if s["id"] < stage["id"] and s["status"] != "confirmed"],
             "来源说明（不等于全文授权）": stage.get("source_refs", []),
-            "作者补充要求": instruction, "局限": "仅使用本次预览内容；没有读取或核验未列出的全文。"}, innovations)
-    if stage["id"] == "STAGE-05" and innovations:
+            "作者补充要求": instruction, "局限": "仅使用本次预览内容；没有读取或核验未列出的全文。"}
+    if stage["id"] == "STAGE-05" and has_contributions:
         value["本次创新点支撑目标"] = "逐条说明已有研究工作及产物覆盖了什么、还缺什么工作。保留现有资源字段供作者按需使用。"
     return value
 

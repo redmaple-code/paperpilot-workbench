@@ -7,17 +7,16 @@ const names = {concept: '概念', claim: '论点', entity: '对象', section: '�
 
 /** Native PaperPilot component. It owns view state, the session owns all editable data. */
 export class StructureEditor {
-  constructor(container, {onStatus, onAssist}) {
+  constructor(container, {onStatus}) {
     this.container = container;
     this.onStatus = onStatus;
-    this.onAssist = onAssist;
     this.zoom = 1;
     this.selection = null;
     this.inspectorTab = 'details';
     this.history = new History();
     container.innerHTML = `
       <aside class="structure-chapters"><div class="structure-pane-heading"><h3>章节大纲</h3><button data-editor-action="add-section" aria-label="新增章节">＋</button></div><nav aria-label="论文章节树" class="structure-tree"></nav></aside>
-      <section class="structure-map"><div class="structure-map-toolbar"><div role="group" aria-label="图谱视图" class="structure-map-modes"><button data-editor-action="outline-map" aria-pressed="true">章节图谱</button><button data-editor-action="full-map" aria-pressed="false">完整图谱</button></div><div><button data-editor-action="add-node">添加论点</button><button data-editor-action="undo" aria-label="撤销结构编辑">撤销</button><button data-editor-action="redo" aria-label="重做结构编辑">重做</button></div></div>
+      <section class="structure-map"><div class="structure-map-toolbar"><div role="group" aria-label="图谱视图" class="structure-map-modes"><button data-editor-action="outline-map" aria-pressed="true">章节图谱</button><button data-editor-action="full-map" aria-pressed="false">完整图谱</button></div><div class="structure-map-edits"><button data-editor-action="add-node">添加论点</button><button data-editor-action="undo" aria-label="撤销结构编辑">撤销</button><button data-editor-action="redo" aria-label="重做结构编辑">重做</button></div></div>
       <div class="structure-outline-map" role="region" aria-label="分层章节图谱"></div>
       <div class="structure-viewport" role="region" aria-label="文章脉络画布"><div class="structure-world"><div class="structure-groups"></div><svg class="structure-edges" aria-label="论证关系"></svg><div class="structure-nodes"></div></div></div>
       <div class="structure-map-footer"><span class="structure-map-count"></span><div><button data-editor-action="zoom-out" aria-label="缩小脉络图">−</button><span class="structure-zoom"></span><button data-editor-action="zoom-in" aria-label="放大脉络图">＋</button><button data-editor-action="fit">适合视图</button></div></div></section>
@@ -152,7 +151,7 @@ export class StructureEditor {
     };
     visit(null, 0);
     for (const section of sections) if (!seen.has(section.section_id)) ordered.push({section, depth: 0});
-    target.innerHTML = ordered.map(({section, depth}) => `<button data-section="${escape(section.section_id)}" style="padding-left:${12 + Math.min(depth, 8) * 16}px" aria-pressed="${this.selection?.kind === 'section' && this.selection.id === section.section_id}"><span>${escape(section.title)}</span><small>${escape(section.purpose || '填写章节目标')}</small></button>`).join('') || '<p class="structure-empty-note">从创意构思生成大纲，也可以手动添加章节。</p>';
+    target.innerHTML = ordered.map(({section, depth}) => `<button data-section="${escape(section.section_id)}" style="padding-left:${12 + Math.min(depth, 8) * 16}px" aria-pressed="${this.selection?.kind === 'section' && this.selection.id === section.section_id}"><span>${escape(section.title)}</span>${section.purpose ? `<small>${escape(section.purpose)}</small>` : ''}</button>`).join('') || '<p class="structure-empty-note">可以对话起草，或手动添加章节。</p>';
   }
 
   openSection(id) {
@@ -235,6 +234,7 @@ export class StructureEditor {
     this.$('[data-editor-action="outline-map"]').setAttribute('aria-pressed', String(!full));
     this.$('[data-editor-action="full-map"]').setAttribute('aria-pressed', String(full));
     this.$('.structure-outline-map').hidden = full;
+    this.$('.structure-map-edits').hidden = !full;
     this.viewport.hidden = !full;
     this.$('.structure-map-footer').hidden = !full;
     if (!full) { this.renderOutlineMap(); return; }
@@ -311,6 +311,9 @@ export class StructureEditor {
     const title = section ? item.title : kind === 'node' ? item.label : item.relation;
     target.innerHTML = `<h3>${escape(section ? '章节目标' : kind === 'node' ? '论证节点' : '论证关系')}</h3><label>${section ? '章节标题' : '名称'}<input data-field="${section ? 'title' : kind === 'node' ? 'label' : 'relation'}" aria-label="${section ? '章节标题' : '节点或关系名称'}" value="${escape(title)}" maxlength="180"></label>
       <label>${section ? '写作目标' : kind === 'node' ? '简述' : '关系依据'}<textarea rows="4" data-field="${section ? 'purpose' : kind === 'node' ? 'summary' : 'relation_basis'}" aria-label="${section ? '章节写作目标' : '内容说明'}">${escape(section ? item.purpose : kind === 'node' ? item.summary : item.relation_basis)}</textarea></label>`;
+    const manual = document.createElement('details');
+    manual.className = 'structure-manual';
+    manual.innerHTML = '<summary>更多手工修改</summary>';
     if (section) {
       const parent = document.createElement('label'); parent.textContent = '父章节';
       const select = document.createElement('select'); select.setAttribute('aria-label', '父章节');
@@ -322,22 +325,22 @@ export class StructureEditor {
       select.innerHTML = '<option value="">根章节</option>' + this.workspace.paper_outline.filter(s => !descendants.has(s.section_id)).map(s => `<option value="${escape(s.section_id)}">${escape(s.title)}</option>`).join('');
       select.value = item.parent_id || '';
       select.onchange = () => this.change(() => { item.parent_id = select.value || null; });
-      parent.append(select); target.append(parent);
+      parent.append(select); manual.append(parent);
       const order = document.createElement('label'); order.textContent = '同级顺序';
       const input = document.createElement('input'); input.type = 'number'; input.min = 0; input.value = item.position || 0; input.setAttribute('aria-label', '章节顺序');
-      input.onchange = () => this.change(() => { item.position = Number(input.value); }); order.append(input); target.append(order);
+      input.onchange = () => this.change(() => { item.position = Number(input.value); }); order.append(input); manual.append(order);
       const bindings = document.createElement('details'); bindings.innerHTML = '<summary>关联脉络节点</summary>';
       for (const node of liveNodes(this.workspace)) {
         const label = document.createElement('label'), checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.checked = item.node_ids?.includes(node.id);
         checkbox.onchange = () => this.change(() => { item.node_ids = checkbox.checked ? [...new Set([...(item.node_ids || []), node.id])] : item.node_ids.filter(key => key !== node.id); });
         label.append(checkbox, document.createTextNode(node.label)); bindings.append(label);
       }
-      target.append(bindings);
+      manual.append(bindings);
     } else {
       if (kind === 'node') {
         const details = document.createElement('details');
         details.innerHTML = `<summary>详细说明</summary><textarea rows="5" data-field="content" aria-label="节点详细说明">${escape(item.content)}</textarea>`;
-        target.append(details);
+        manual.append(details);
       } else {
         const endpoints = new Map(this.workspace.graph.nodes.map(node => [node.id, node.label]));
         const relation = document.createElement('p');
@@ -348,8 +351,6 @@ export class StructureEditor {
       const note = document.createElement('p'); note.className = 'structure-empty-note';
       note.textContent = `${item.provenance === 'extracted' ? '来源提取' : item.provenance === 'ai_suggestion' ? 'AI 建议' : '作者编辑'}，${item.confidence == null ? '置信度待评估' : '置信度 ' + Math.round(item.confidence * 100) + '%'}。`;
       target.append(note);
-      const sourceButton = document.createElement('button'); sourceButton.textContent = `查看来源依据（${item.source_refs?.length || 0}）`; sourceButton.onclick = () => { this.inspectorTab = 'evidence'; this.renderInspector(); }; target.append(sourceButton);
-      const assist = document.createElement('button'); assist.textContent = '请 AI 补充'; assist.onclick = () => this.onAssist({kind, id}); target.append(assist);
       this.renderSuggestions(target, id);
     }
     const remove = document.createElement('button'); remove.textContent = section ? '删除章节' : '删除当前对象'; remove.className = 'structure-delete';
@@ -361,7 +362,8 @@ export class StructureEditor {
         w.paper_outline = w.paper_outline.filter(s => !ids.has(s.section_id));
       } else deleteItem(w, kind, id);
       this.selection = null;
-    }); target.append(remove);
+    }); manual.append(remove);
+    target.append(manual);
     for (const field of target.querySelectorAll('[data-field]')) field.oninput = () => this.change(() => {
       if (section) item[field.dataset.field] = field.value;
       else editItem(this.workspace, kind, id, {[field.dataset.field]: field.value});

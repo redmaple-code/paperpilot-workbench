@@ -2,7 +2,7 @@
 import copy
 import uuid
 
-from paperpilot.services import innovation_points, outline, workflow, agent_actions, agent_domain_adapters
+from paperpilot.services import agent_module_context as inputs, outline, workflow, agent_actions, agent_domain_adapters
 from paperpilot.services import structure_workspaces as store, structure_graph as graph
 from paperpilot.services.plan_state import plan_from_snapshot, derived_position
 
@@ -12,10 +12,8 @@ def proposal_payload(conn, pid, wid, draft_id=None, replace_outline=False):
     draft = store.read_draft(conn, pid, wid, draft_id) if draft_id else None
     if draft and draft["base_revision"] != current["version"]:
         graph.fail("结构草稿基线已变化，请比较后重新生成。", "workspace_stale", 409)
-    refs = innovation_points.usage_references(conn, pid, "structure_draft", draft_id, draft["version"]) if draft else (
-        innovation_points.usage_references(conn, pid, "structure_workspace", wid, current["version"]))
-    if not innovation_points.references_current(conn, pid, refs):
-        graph.fail("论文创新点已变化，请重新生成结构建议。", "innovation_context_stale", 409)
+    source = ("structure_draft", draft_id, draft["version"]) if draft else ("structure_workspace", wid, current["version"])
+    used = inputs.review_artifact(conn, pid, source, run_id=draft["run_id"] if draft else None)
     value = draft["workspace"] if draft else current["workspace"]
     tree = outline.read_outline(conn, pid)
     sections = value.get("paper_outline", [])
@@ -37,7 +35,7 @@ def proposal_payload(conn, pid, wid, draft_id=None, replace_outline=False):
     return {"workspace_id": wid, "draft_id": draft_id, "workspace_revision": current["version"],
             "outline_version": tree["version"], "workflow_version": workflow.current_snapshot(conn, pid)["version"],
             "source_hash": value["source"]["content_hash"], "operations": operations, "sections": sections,
-            "section_ids": ids, "replace_outline": replace_outline, **({"innovation_refs": refs} if refs else {})}
+            "section_ids": ids, "replace_outline": replace_outline, **inputs.usage_aliases(used)}
 
 
 def preview(conn, pid, payload, version, selection):
@@ -60,12 +58,17 @@ def apply(conn, pid, payload, version, selection, request_id):
     diff = preview(conn, pid, payload, version, selection)
     if diff["stage_revision_required"] and not selection.get("acknowledge_revision"):
         graph.fail("请明确接受修订已确认的大纲阶段。", "revision_required", 409)
+    wid = payload["workspace_id"]
+    draft = store.read_draft(conn, pid, wid, payload["draft_id"]) if payload.get("draft_id") else None
+    origin = ("structure_draft", draft["id"], draft["version"]) if draft else ("structure_workspace", wid, payload["workspace_revision"])
+    used = inputs.review_artifact(conn, pid, origin, run_id=draft["run_id"] if draft else None)
+    if draft:
+        inputs.bind_artifact_run(conn, pid, origin, draft["run_id"])
     current_tree = outline.read_outline(conn, pid)
     surviving = {n["id"] for n in diff["after"]}
     links = [link for link in current_tree.get("links", []) if link.get("node_id") in surviving]
     result = outline._write_version(conn, pid, version, request_id, diff["after"], links, source="traceify_proposal")
-    innovation_points.record_usage(conn, pid, payload.get("innovation_refs", []), "outline", str(result["version"]),
-                                   result["version"], "已采纳 Traceify 大纲")
+    outline.inherit_sources(conn, pid, origin, version, result["version"], used, "已采纳 Traceify 大纲")
     snapshot = workflow.current_snapshot(conn, pid)
     plan = plan_from_snapshot(snapshot)
     stage = plan["stages"][1]
@@ -85,7 +88,7 @@ def apply(conn, pid, payload, version, selection, request_id):
         stage_status=position[1] if position else snapshot["stage_status"], stage_outputs={"startup_plan": plan}, confirmation_status="pending")
     current = store.read(conn, pid, payload["workspace_id"])
     value = copy.deepcopy(current["workspace"])
-    candidate = store.read_draft(conn, pid, payload["workspace_id"], payload["draft_id"])["workspace"] if payload.get("draft_id") else value
+    candidate = draft["workspace"] if draft else value
     selected_sections = []
     selected_node_ids = set()
     operation_ids = {op.get("id", (op.get("node") or {}).get("id")) for op in diff["operations"] if op["op"] != "delete_node"}
@@ -116,12 +119,16 @@ def apply(conn, pid, payload, version, selection, request_id):
     value["domain_versions"] = {"outline": result["version"], "workflow": new_workflow["version"]}
     saved = store.write(conn, pid, payload["workspace_id"], {"request_id": request_id + ":bindings", "expected_workspace_revision": current["version"],
                         "source_hash": value["source"]["content_hash"], "commands": [{"op": "replace_graph", "workspace": value}]},
-                        domain_updates={"outline_bindings": value["outline_bindings"], "domain_versions": value["domain_versions"]})
+                        domain_updates={"outline_bindings": value["outline_bindings"], "domain_versions": value["domain_versions"]},
+                        source_artifact=origin, historical_refs=(("outline", pid, version),))
+    target = ("structure_workspace", wid, saved["version"])
+    inputs.record_usage(conn, pid, used, *target, "已采纳的 Traceify 结构")
     return {**result, "workspace_revision": saved["version"], "workflow_version": new_workflow["version"]}
 
 
 def install(adapters):
     from paperpilot.services import agent_tools, structure_tools
-    adapters["structure_outline"] = {"preview": preview, "apply": apply}
+    agent_actions.register_operation(adapters, "structure_outline", title="Traceify 章节与目标提案",
+                                     kind="outline_proposal", resource_kind="outline", preview=preview, apply=apply)
     if "traceify_context" not in agent_tools.REGISTRY:
         agent_tools.register_provider(structure_tools)

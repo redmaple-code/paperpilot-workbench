@@ -21,16 +21,34 @@
     return `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${paths[name] || paths.write}</svg>`;
   };
   document.body.classList.add('studio');
-  const standaloneOutline = location.pathname === '/outline';
-  const standaloneTerms = location.pathname === '/terms';
+  const {moduleId, moduleView, moduleTitle, moduleTopic, moduleSelector} = document.body.dataset;
+  const standaloneOutline = location.pathname === '/outline' || moduleId === 'outline';
+  const standaloneTerms = location.pathname === '/terms' || moduleId === 'terms';
+  const projectOptional = moduleId === 'papers' || moduleId === 'manuscript-import';
+  const canRenamePaper = moduleId === 'papers' || moduleId === 'paper';
   pp.standaloneOutline = standaloneOutline;
   pp.standaloneTerms = standaloneTerms;
+  pp.standaloneModule = Boolean(moduleView);
+  pp.standaloneModuleId = moduleId;
   pp.paperWorkspaceUrl = (path, hash = '', project = pp.current?.project?.id) =>
     path + (project ? '?' + new URLSearchParams({project}) : '') + (hash ? '#' + hash : '');
+  if (moduleView) {
+    pp.moduleTarget = route => location.hash === '#' + route ? new URLSearchParams(location.search) : null;
+    pp.rememberModuleTarget = (route, values) => {
+      if (location.hash !== '#' + route) return;
+      const url = new URL(location.href);
+      for (const [key, value] of Object.entries(values)) {
+        if (value) url.searchParams.set(key, value);
+        else url.searchParams.delete(key);
+      }
+      if (url.href !== location.href) window.history.replaceState(null, '', url);
+    };
+  }
   document.body.classList.toggle('desktop-outline', standaloneOutline);
   document.body.classList.toggle('desktop-terms', standaloneTerms);
+  document.body.classList.toggle('standalone-module', pp.standaloneModule);
   const shell = $('.shell'), workspace = $('.workspace'), sidebar = $('.sidebar');
-  if (standaloneTerms) {
+  if (standaloneTerms || moduleView) {
     workspace.classList.add('ws-assistant-collapsed');
     $('#autoPreviewBuild').checked = false;
   }
@@ -47,7 +65,7 @@
   sidebar.id = 'workspaceSidebar'; header.prepend(libraryToggle);
   const assistToggle = document.createElement('button');
   assistToggle.type = 'button'; assistToggle.className = 'ws-assist-toggle';
-  assistToggle.innerHTML = icon('assist') + '<span>论文 Agent</span>';
+  assistToggle.innerHTML = icon('assist') + (standaloneOutline ? '<span>大纲对话</span>' : '<span>论文 Agent</span>');
   assistToggle.setAttribute('aria-controls', 'workspaceAssistant'); assistToggle.setAttribute('aria-expanded', 'false');
   header.append(assistToggle);
   $('#newProject').innerHTML = icon('plus') + '新建论文';
@@ -80,6 +98,11 @@
   $('#projectSearch').placeholder = '搜索你的论文';
   $('.side-note').textContent = '论文与资料保存在本机';
   const center = document.createElement('div'); center.className = 'ws-center'; center.id='workspaceMain';center.tabIndex=-1;workspace.append(center);
+  if (moduleView) {
+    center.inert = !projectOptional;
+    $('#projectName').readOnly = !canRenamePaper;
+    if (!projectOptional) $('#projectMeta').textContent = '从论文对话选择论文后，即可在这里操作。';
+  }
   const skip=document.createElement('a');skip.className='ws-skip-link';skip.href='#workspaceMain';skip.textContent='跳到当前工作区';document.body.prepend(skip);
   ['#readingWorkspace','#outline','#knowledge','#visual'].forEach(selector => move(center, selector));
   const views = {};
@@ -94,8 +117,11 @@
   move(planning,'#workflowDashboard');
   const settings = view('settings','论文设置','管理当前论文配置、模型绑定与文风偏好。');
   const history = view('history','版本与诊断','查看已保存的内容、修订记录、AI 任务与构建结果。');
+  if (['paper-library', 'manuscript-import', 'agent-settings'].includes(moduleView)) {
+    pp.standaloneModuleHost = view(moduleView, moduleTitle, '');
+  }
   const assistant = document.createElement('aside'); assistant.id = 'workspaceAssistant'; assistant.className = 'ws-assistant'; assistant.setAttribute('aria-label','论文 Agent 侧栏'); workspace.append(assistant);
-  assistant.innerHTML = `<div class="ws-assistant-heading"><h2>${icon('assist')}论文 Agent</h2><button type="button" id="closeWorkspaceAssistant">收起</button></div>`;
+  assistant.innerHTML = `<div class="ws-assistant-heading"><h2>${icon('assist')}${standaloneOutline ? '大纲对话' : '论文 Agent'}</h2><button type="button" id="closeWorkspaceAssistant">收起</button></div>`;
   const assistNav = document.createElement('div'); assistNav.className = 'ws-subnav'; assistNav.setAttribute('role','group'); assistNav.setAttribute('aria-label','辅助任务'); assistant.append(assistNav);
   const assistPages = {};
   [['ai','AI 辅助'],['continue','续写'],['revise','指定修改'],['recover','恢复']].forEach(([name,label], index) => {
@@ -131,6 +157,22 @@
   move(assistPages.revise,'#targetedModification');
   move(assistPages.revise,'.targeted-modification');
   move(assistPages.recover,'.revision-recovery'); move(assistPages.recover,'#editorRecoveryWorkbench');
+  const writingToolKeys = {manuscript:'ai', companion:'ai', follow:'ai', continue:'continue', modify:'revise', recovery:'recover'};
+  if (moduleView) {
+    const revision = document.createElement('section');
+    revision.className = 'paper-revision-controls';
+    revision.id = 'workspaceRevisionControls';
+    revision.setAttribute('aria-label', '人工修订模式');
+    revision.append($('#workflowModeState'), $('#workflowModeControls'));
+    $('#write').prepend(revision);
+    const tool = moduleView === 'write' && assistPages[writingToolKeys[moduleId]];
+    if (tool) {
+      tool.hidden = false;
+      tool.classList.add('ws-main-writing-tool');
+      $('#write').append(tool);
+      if (writingToolKeys[moduleId] === 'ai') $('#workflowAssistAction').value = moduleId === 'manuscript' ? 'write' : moduleId;
+    }
+  }
   const recoveryHint=document.createElement('p'); recoveryHint.className='muted'; recoveryHint.textContent='恢复前先比较当前内容与保存的副本，避免覆盖尚未合并的修改。'; assistPages.recover.prepend(recoveryHint);
   ['#workflowContentHistory','#workflowEventHistory','#workflowJobHistory'].forEach((selector,index)=>{
     const block=document.createElement('details'); block.open=index===0;
@@ -158,7 +200,7 @@
       const select=()=>{
         pages.forEach(item=>{item.page.hidden=item.page!==page;item.button.setAttribute('aria-pressed',String(item.page===page));});
         if (workspace.dataset.view === route) {
-          window.history.replaceState(null, '', `#${route}/${key}`);
+          if (!routing) window.history.replaceState(null, '', `#${route}/${key}`);
           if (!routing) document.dispatchEvent(new CustomEvent('paperpilot:view-changed', {detail: {view: route, task: key}}));
         }
       };
@@ -254,7 +296,7 @@
   move(visualLibrary, '#visualAssetStatus'); move(visualLibrary, '.visual-workspace'); move(visualLibrary, '.visual-copy');
   const drawingStudio = visual.querySelector('.drawing-studio');
   const evidenceStudio = visual.querySelector('.visual-evidence-studio');
-  pp.resultModuleView = new URLSearchParams(location.search).get('view') === 'module';
+  pp.resultModuleView = Boolean(moduleView) || new URLSearchParams(location.search).get('view') === 'module';
   const visualPages = subpages(visual, [
     ['图像库', [visualLibrary], 'library'], ['绘图任务', [drawingStudio], 'drawing'],
     ['结果与图表', [$('#resultAuthorLibrary')], 'result-library'], ['检查报告', [evidenceStudio], 'review'],
@@ -420,6 +462,7 @@
     ['文章脉络', [outlineStructure], 'nodes'], ['文本大纲', [outlineText], 'text'],
     ['正式章节', [outlineNodes], 'formal'], ['AI 建议', [outlineSuggestions], 'suggestions']
   ], '大纲任务');
+  if (standaloneOutline) outlinePages[3].button.hidden = true;
   function mountFormalOutlineCanvas() {
     if (!standaloneOutline || workspace.dataset.view !== 'outline' || outlinePages[2].page.hidden
       || !window.X6 || $('#legacyOutlineScript')) return;
@@ -456,19 +499,32 @@
     ['AI 任务', [historyBlocks[2]], 'ai'], ['PDF 构建', [$('.build-history')], 'builds']
   ], '历史类别');
   historyPages[3].page.prepend(buildOptions, readerTools);
+  if (moduleId === 'pdf') {
+    readerTools.open = true;
+    $('#preview').prepend(readerTools);
+    const builds = document.createElement('button');
+    builds.type = 'button';
+    builds.textContent = '查看构建历史';
+    builds.onclick = () => navigate('history/builds');
+    readerTools.append(builds);
+  }
   const paperSwitcher = document.createElement('details'); paperSwitcher.className = 'ws-paper-switcher';
   paperSwitcher.innerHTML = '<summary><span>当前论文</span><strong id="workspaceCurrentPaper">选择论文</strong></summary><div class="ws-paper-picker"></div>';
   sidebar.prepend(paperSwitcher);
   const picker = paperSwitcher.lastElementChild;
   picker.addEventListener('click', event => {
     if (event.target.closest('.project-item')) {
-      paperSwitcher.open = false;
+      if (moduleId !== 'papers') paperSwitcher.open = false;
       paperSwitcher.querySelector('summary').focus();
     }
   });
   ['#projectSearch', '#projectSearchScope', '#projects', '#newProject'].forEach(selector => move(picker, selector));
   sidebar.querySelectorAll(':scope > h3').forEach(heading => heading.remove());
   if (guide) { paperSwitcher.after(guide); guide.after(tabs); }
+  if (moduleId === 'papers') {
+    pp.standaloneModuleHost.append(paperSwitcher, $('#archiveProject'), $('#projectLifecycleCard'));
+    paperSwitcher.open = true;
+  }
   let switcherProjectId = '';
   function organizeTaskExtensions() {
     [
@@ -493,6 +549,11 @@
   const updatePdf=()=>{empty.hidden=Boolean($('#pdfFrame').getAttribute('src')&&!$('#pdfFrame').getAttribute('src').startsWith('about:'));$('#pdfFrame').classList.toggle('ws-empty-frame',!empty.hidden);};
   new MutationObserver(updatePdf).observe($('#pdfFrame'),{attributes:true,attributeFilter:['src']});updatePdf();
   const viewNames={...labels,planning:'启动与流程',history:'版本与诊断',settings:'论文设置'};
+  const knownView = path => {
+    const [name, task, extra] = path.split('/');
+    return !extra && (Object.hasOwn(viewNames, name) || Object.hasOwn(views, name))
+      && (!task || taskGroups.get(name)?.some(page => page.key === task));
+  };
   let routing=false, currentView='write';
   const wideWorkspace = matchMedia('(min-width:1191px)');
   function setOutlineAssistant(open) {
@@ -505,7 +566,7 @@
     shell.classList.remove('ws-library-open');
     workspace.classList.remove('ws-assistant-open');
     libraryToggle.setAttribute('aria-expanded','false');
-    if (standaloneOutline) return setOutlineAssistant(false);
+    if (standaloneOutline) return setOutlineAssistant(wideWorkspace.matches && !assistant.hidden);
     const assistantVisible = !assistant.hidden && matchMedia('(min-width:1191px)').matches && !workspace.classList.contains('ws-assistant-collapsed');
     assistToggle.setAttribute('aria-expanded',String(assistantVisible));
   }
@@ -520,15 +581,17 @@
   }
   function navigate(name, fromLegacy=false) {
     if(routing)return;
+    if (moduleView && !knownView(name)) return;
     if (standaloneOutline && name.split('/')[0] !== 'outline') {
       if (name !== 'workspaceMain') leaveOutline(pp.paperWorkspaceUrl('/', name === 'chat' ? 'chat' : 'chat/' + name));
       return;
     }
-    if (standaloneTerms && name !== 'knowledge/terms') {
+    if (standaloneTerms && !moduleView && name !== 'knowledge/terms') {
       if (name !== 'knowledge' && name !== 'workspaceMain') location.assign(pp.paperWorkspaceUrl('/', name === 'chat' ? 'chat' : 'chat/' + name));
       return;
     }
     let [viewName, task] = name.split('/'); name = viewName;
+    if (standaloneOutline && task === 'suggestions') task = 'nodes';
     if (name === 'planning' && !task) task = 'startup';
     routing=true;currentView=name;
     if(labels[name]&&!fromLegacy)$(`.tabs [data-tab="${name}"]`)?.click();
@@ -537,18 +600,20 @@
     $('#readingWorkspace').hidden=!['write','preview'].includes(name);
     ['outline','knowledge','visual'].forEach(key=>{const node=$('#'+key);node.hidden=key!==name;node.classList.toggle('active',key===name);});
     tabs.querySelectorAll('button').forEach(button=>{const selected=(button.dataset.tab||button.dataset.view)===name;button.classList.toggle('active',selected);if(selected)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');});
-    workspace.dataset.view=name;$('#workspaceViewTitle').textContent=viewNames[name]||name;
+    workspace.dataset.view=name;
     const group = taskGroups.get(name);
     const destination = group?.find(item => item.key === task);
     destination?.select();
     const activeTask = group?.find(item => !item.page.hidden)?.key;
-    const nextHash = `#${name}${activeTask ? '/' + activeTask : ''}`;
+    const route = `${name}${activeTask ? '/' + activeTask : ''}`;
+    $('#workspaceViewTitle').textContent=route===moduleView ? moduleTitle : viewNames[name]||moduleTitle||name;
+    const nextHash = '#' + route;
     if(location.hash!==nextHash)window.history.replaceState(null,'',nextHash);
     $('#compile').hidden = false; buildOptions.hidden = false;
     $('#workspaceViewHint').textContent=({write:'选择文件，继续你的研究写作',outline:'组织章节，审阅结构建议',knowledge:'检索、整理和核对研究资料',preview:'PDF 与源码始终对应同一构建',visual:'绘图、审阅并管理图像版本',planning:'规划、资源待办与发布',history:'所有历史集中在这里',settings:'配置只在明确保存后生效'})[name];
     // The agent panel is global: keep it available on every view so the same
     // conversation can drive outline, knowledge and settings too.
-    assistToggle.hidden = false;
+    assistToggle.hidden = Boolean(moduleView && !standaloneOutline);
     if (!standaloneOutline) assistant.hidden = false;
     closeDrawers();
     center.scrollTop=0;routing=false;
@@ -557,14 +622,85 @@
   tabs.querySelectorAll('[data-tab]').forEach(button=>button.addEventListener('click',()=>navigate(button.dataset.tab,true)));
   pp.openWorkspace=navigate;
   pp.showAgentSidebar = () => {
-    if (standaloneOutline) return;
+    if (standaloneOutline) { setOutlineAssistant(true); return; }
     workspace.classList.remove('ws-assistant-collapsed');
     if (!matchMedia('(min-width:1191px)').matches) workspace.classList.add('ws-assistant-open');
     assistToggle.setAttribute('aria-expanded','true');
   };
+  if (standaloneOutline) pp.closeOutlineAgentOverlay = () => {
+    if (!wideWorkspace.matches) setOutlineAssistant(false);
+  };
   const moduleButton = document.createElement('button'); moduleButton.id = 'openCurrentModuleAgent'; moduleButton.type = 'button';
   moduleButton.textContent = '讨论当前模块'; $('.ws-location-bar').append(moduleButton);
-  if (standaloneOutline || standaloneTerms) {
+  if (moduleView) {
+    moduleButton.hidden = true;
+    const links = document.createElement('nav');
+    links.className = 'ws-module-links';
+    links.setAttribute('aria-label', '论文导航');
+    const back = document.createElement('a');
+    back.href = '/#chat';
+    back.textContent = '返回论文对话';
+    if (standaloneOutline) back.onclick = event => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      leaveOutline(back.href);
+    };
+    const home = document.createElement('button');
+    home.type = 'button';
+    home.textContent = '返回' + moduleTitle;
+    home.onclick = () => navigate(moduleView);
+    home.hidden = true;
+    const discuss = document.createElement('a');
+    discuss.textContent = '与 Agent 讨论';
+    discuss.hidden = true;
+    links.append(home, back, discuss);
+    bar.append(links);
+    document.addEventListener('paperpilot:view-changed', () => {
+      home.hidden = location.hash === '#' + moduleView;
+      if (home.hidden) $('#workspaceViewTitle').textContent = moduleTitle;
+    });
+    let displayedProject;
+    const identifyProject = () => {
+      const project = pp.current?.project?.id;
+      if (!project) return;
+      center.inert = false;
+      const page = new URL(location.href);
+      if (page.searchParams.get('project') !== project) {
+        if (page.searchParams.has('project')) {
+          for (const key of ['asset', 'assetVersion', 'assetArchived', 'dataset', 'resultVersion', 'job']) page.searchParams.delete(key);
+        }
+        page.searchParams.set('project', project);
+        window.history.replaceState(null, '', page);
+      }
+      back.href = pp.paperWorkspaceUrl('/', 'chat', project);
+      if (moduleTopic) {
+        const chat = new URL(back.href);
+        chat.searchParams.set('topic', moduleTopic);
+        chat.searchParams.set('entry', moduleId);
+        const params=new URLSearchParams(location.search);
+        const args=pp.agentPageTarget?.(moduleId) || ({
+          results:{id:params.get('dataset'),version:params.get('resultVersion')},
+          images:{id:params.get('asset'),version:params.get('assetVersion')},
+          pdf:{id:params.get('job'),version:''},
+        })[moduleId];
+        if(args?.id && (args.version || moduleId === 'pdf'))chat.searchParams.set('target',JSON.stringify(args));
+        discuss.href = chat.href;
+        discuss.hidden = false;
+      }
+      if (displayedProject !== project && moduleSelector && location.hash === '#' + moduleView) {
+        const target = $(moduleSelector);
+        for (let parent = target?.parentElement; parent && parent !== center; parent = parent.parentElement) {
+          if (parent.tagName === 'DETAILS') parent.open = true;
+        }
+      }
+      displayedProject = project;
+    };
+    discuss.addEventListener('click',identifyProject);
+    discuss.addEventListener('focus',identifyProject);
+    document.addEventListener('paperpilot:project-loaded', identifyProject);
+    identifyProject();
+  }
+  if (!moduleView && (standaloneOutline || standaloneTerms)) {
     moduleButton.hidden = true;
     const back = document.createElement('a');
     back.id = standaloneOutline ? 'outlineBackToPaper' : 'termsBackToPaper';
@@ -598,8 +734,17 @@
     if(project!==pp.data?.project?.id)return;
     // PDF.js measures its container on load: reveal the reader before assigning its URL.
     if (!options.background) navigate('preview');
+    if (options.background) job = pp.moduleTarget?.('preview')?.get('job') || job;
+    pp.rememberModuleTarget?.('preview', {job});
     openReader(project,job);
   };
+  if (moduleView) {
+    document.addEventListener('paperpilot:project-loaded', () => {
+      const job = pp.moduleTarget('preview')?.get('job');
+      const project = pp.current?.project?.id;
+      if (job && project && $('#pdfFrame').dataset.readingJob !== job) openReader?.(project, job);
+    });
+  }
   libraryToggle.onclick=()=>{const open=shell.classList.toggle('ws-library-open');libraryToggle.setAttribute('aria-expanded',String(open));};
   assistToggle.onclick=()=>{
     if (standaloneOutline) {
@@ -614,7 +759,14 @@
     else {workspace.classList.remove('ws-assistant-open');if(wideWorkspace.matches)workspace.classList.add('ws-assistant-collapsed');assistToggle.setAttribute('aria-expanded','false');}
     assistToggle.focus();
   };
-  document.addEventListener('keydown',event=>{if(event.key==='Escape'){const libraryOpen=shell.classList.contains('ws-library-open');const assistOpen=workspace.classList.contains('ws-assistant-open');closeDrawers();if(libraryOpen)libraryToggle.focus();else if(assistOpen)assistToggle.focus();}});
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || (standaloneOutline && document.querySelector('dialog[open]'))) return;
+    const libraryOpen = shell.classList.contains('ws-library-open');
+    const assistOpen = workspace.classList.contains('ws-assistant-open');
+    closeDrawers();
+    if (libraryOpen) libraryToggle.focus();
+    else if (assistOpen) assistToggle.focus();
+  });
   document.addEventListener('click',event=>{if(shell.classList.contains('ws-library-open')&&!sidebar.contains(event.target)&&!libraryToggle.contains(event.target))closeDrawers();});
   // Group the actual project nodes, retaining their existing switch/dirty-input protection.
   function groupProjects(){
@@ -652,7 +804,7 @@
   function updateAccess(){
     const project=pp.data?.project;if(!project)return;
     $('#workspaceCurrentPaper').textContent = project.name;
-    if (switcherProjectId !== project.id) paperSwitcher.open = false;
+    if (moduleId !== 'papers' && switcherProjectId !== project.id) paperSwitcher.open = false;
     switcherProjectId = project.id;
     actions.hidden = Boolean(pp.data.workflow_enabled);
     legacyPlanning.hidden = Boolean(pp.data.workflow_enabled);
@@ -661,6 +813,7 @@
     $('#workspaceAccessState').textContent=readonly?(project.archived?'已归档 · 只读':'已发布 · 只读'):'可编辑';
     $('#workspaceAccessState').classList.toggle('is-readonly',readonly);
     ['#editor','#outlineText','#projectName'].forEach(selector=>$(selector).readOnly=readonly);
+    if (moduleView && !canRenamePaper) $('#projectName').readOnly = true;
     ['#saveFile','#saveOutline','#addFile','#deleteFile','#saveSettings','#addTerm','#addCorpus','#addRef','#saveDomainBinding','#saveAiBinding'].forEach(selector=>{
       const node=$(selector);if(!node)return;if(readonly&&!node.disabled){node.dataset.workspaceDisabled='true';node.disabled=true;}else if(!readonly&&node.dataset.workspaceDisabled){node.disabled=false;delete node.dataset.workspaceDisabled;}
     });
@@ -674,14 +827,16 @@
   new MutationObserver(updateAccess).observe($('#projectLifecycleState'),{childList:true});
   document.addEventListener('paperpilot:project-changed',()=>{closeDrawers();document.querySelectorAll('.ws-file-actions,.ws-history-build-options').forEach(node=>node.open=false);});
   const initialHash=location.hash.slice(1);
-  const initialView=standaloneOutline
+  const initialView=moduleView ? (knownView(initialHash) ? initialHash : moduleView) : (standaloneOutline
     ? (initialHash.startsWith('outline/') ? initialHash : 'outline/nodes')
-    : standaloneTerms ? 'knowledge/terms' : initialHash;
+    : standaloneTerms ? 'knowledge/terms' : initialHash);
   pp.initialWorkspaceLocation = initialView;
   if (standaloneOutline) document.title = '章节大纲 | PaperPilot';
+  if (standaloneOutline) setOutlineAssistant(!moduleView && wideWorkspace.matches);
   if (standaloneTerms) document.title = '术语库 | PaperPilot';
-  navigate(viewNames[initialView.split('/')[0]]?initialView:'write');updateAccess();
-  window.addEventListener('hashchange',()=>{const name=location.hash.slice(1);if(viewNames[name.split('/')[0]])navigate(name);});
+  if (moduleView) document.title = moduleTitle + ' | PaperPilot';
+  navigate(moduleView || viewNames[initialView.split('/')[0]] ? initialView : 'write');updateAccess();
+  window.addEventListener('hashchange',()=>{const name=location.hash.slice(1);if(moduleView ? knownView(name) : viewNames[name.split('/')[0]])navigate(name);});
   document.querySelectorAll('h2,h3,h4').forEach(node=>{
     for(const text of node.childNodes)if(text.nodeType===Node.TEXT_NODE)text.textContent=text.textContent.replace(/\s*[（(]REQ-\d+[）)]/g,'');
   });

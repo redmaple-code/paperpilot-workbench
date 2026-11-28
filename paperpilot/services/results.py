@@ -139,6 +139,13 @@ def read_dataset(conn, project_id: str, dataset_id: str) -> dict:
     return dict(item) | {"versions": [public_version(row) for row in versions]}
 
 
+def version_catalog(conn, project_id):
+    return [dict(row) for row in conn.execute("""
+        SELECT d.id AS dataset_id,d.title,v.id,v.version_no FROM result_datasets d
+        JOIN result_versions v ON v.dataset_id=d.id AND v.project_id=d.project_id
+        WHERE d.project_id=? ORDER BY d.title,v.version_no DESC,d.id""", (project_id,))]
+
+
 def checked_content(row: sqlite3.Row) -> bytes:
     content = row["content"]
     if visual_assets.digest(content) != row["sha256"]:
@@ -313,3 +320,13 @@ def derive(conn, project_id: str, dataset_id: str, version_id: str, *, operation
     return _append(conn, project_id, dataset_id=dataset_id, title="", filename=f"result-from-v{source['version_no']}.csv",
                    content=content, columns=new_columns, row_count=len(new_rows), note=note, request_id=request_id,
                    fingerprint=fingerprint, parent_version_id=version_id, operation={"version": 1, **operation})
+
+
+def agent_versions(conn, scope):
+    return [{**r, "version":r["version_no"]} for r in list_datasets(conn, scope.project_id)]
+
+
+def agent_target(conn, pid, target):
+    row = version(conn,pid,target["id"],target["version"])
+    return {"id":target["id"],"version":row["id"],"title":dataset(conn,pid,target["id"])["title"],
+            "version_no":row["version_no"],"row_count":row["row_count"],"columns":json.loads(row["columns_json"])}

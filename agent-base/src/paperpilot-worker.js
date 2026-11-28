@@ -54,7 +54,7 @@ async function run(config) {
   const store = new HostStore(config.snapshot || undefined);
   if (!config.snapshot) store.state.messages = config.history.filter(m => m.role !== 'system').map(historyMessage);
   const model = { id: config.model, name: config.model, api: 'openai-completions', provider: 'paperpilot',
-    contextWindow: 128000, maxTokens: 2000, reasoning: false, input: ['text'],
+    contextWindow: config.contextWindow || 128000, maxTokens: config.outputTokens || 2000, reasoning: false, input: ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
   const streamFn = (_, context, options) => {
     const stream = createAssistantMessageEventStream();
@@ -80,6 +80,8 @@ async function run(config) {
     return stream;
   };
   const base = await AgentBase.create({ model, streamFn, store, context: false, systemPrompt: config.system,
+    maxOutputTokens: config.outputTokens,
+    estimateTokens: config.inputTokens === undefined ? undefined : () => config.inputTokens,
     classifyModelFailure: () => 'failed',
     limits: config.limits, maxTools: config.maxTools, toolExecution: 'sequential',
     tools: config.tools.map(tool => ({ ...tool, label: tool.name, replay: 'never', executionMode: 'sequential',
@@ -87,7 +89,7 @@ async function run(config) {
         const result = await request('tool', { id, name: tool.host_dispatch ? args.name : tool.name, args: tool.host_dispatch ? args.arguments : args });
         return { ...textResult(JSON.stringify(result), result), isError: result.ok === false };
       } })),
-    finishTurn: async () => {
+    finishTurn: async turn => {
       const result = await request('steering', {});
       for (const item of result.items || []) {
         if (!store.snapshot().queues.steering.some(entry => entry.id === item.id)) {
@@ -97,6 +99,10 @@ async function run(config) {
         }
       }
       if (result.items?.length) await request('steering_ack', { ids: result.items.map(item => item.id) });
+      if (config.finishOnToolResult && !result.items?.length &&
+          turn.toolResults.some(item => !item.isError && item.details?.data?.complete === true)) {
+        return { action: 'end' };
+      }
     },
   });
   for (const [key, result] of Object.entries(config.reconciliations || {})) {

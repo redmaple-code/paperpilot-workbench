@@ -50,6 +50,18 @@ def create_router(database, project_read, project_write, storage_root):
         with connection(project_id, True) as conn:
             jobs.begin(conn)
             run = evidence.get_run(conn, project_id, run_id)
+            from paperpilot.services import agent_media, agent_module_tasks
+            agent_id = agent_media.VISION.run_id(project_id, run_id)
+            execution = conn.execute("SELECT * FROM agent_runs WHERE project_id=? AND id=?", (project_id,agent_id)).fetchone()
+            if execution and not conn.execute("SELECT 1 FROM visual_reports WHERE run_id=?", (run_id,)).fetchone():
+                try:
+                    info = agent_module_tasks.recovery_preview(conn, execution)
+                except ProjectServiceError as exc:
+                    if exc.code != "result_unknown":
+                        raise
+                else:
+                    if info["recovery"] == "known_output":
+                        return evidence.read_run(conn, project_id, run_id) | {"recovery": info, "message": info["note"]}
             if run["status"] in {"queued", "running"}:
                 conn.execute("UPDATE visual_check_runs SET status='unknown',error_code='provider_unknown',updated_at=? WHERE id=?", (jobs.stamp(), run_id))
             return evidence.read_run(conn, project_id, run_id) | {"message": "已核对本地任务记录。结果不明时请核对提供方账单，不会自动重发请求。"}

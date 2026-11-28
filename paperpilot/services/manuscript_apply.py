@@ -10,7 +10,7 @@ from pathlib import PurePosixPath
 
 from paperpilot.services import (content_versions, human_revision, logic_graph, manuscript_asset_journal as journal, manuscript_import as store,
                                  manuscript_plan as plan, outline, plan_state, project_resources,
-                                 provider_runtime, reference_library, startup_workflow, visual_assets, workflow)
+                                 provider_runtime, reference_library, startup_workflow, term_comparison, visual_assets, workflow)
 from paperpilot.services.manuscript_sources import safe_path
 from paperpilot.services.project_errors import ProjectServiceError
 
@@ -259,26 +259,16 @@ def _write_research(conn,pid,item,current,request):
 
 def _write_outline(conn,pid,item,current,request,parents):
     data=item['data']
-    graph=outline.read_outline(conn,pid)
-    nodes=graph['nodes']
     node_id=current['id'] if current else item['id']
     parent=next((parents[level] for level in range(data['level']-1,0,-1) if level in parents),None)
-    node={'id':node_id,'title':item['title'],'source_anchor':data['path'],'source_status':'active',
-          'source_version':content_versions.current_version(conn,pid,'file',data['path'])}
-    if current:
-        match=next(n for n in nodes if n['id']==node_id)
-        match.update(node)
-    else:
-        nodes=[*nodes,node | {'position':len(nodes),'parent_id':parent,'status':'draft'}]
+    result=outline.write_import_section(
+        conn,pid,base_version=outline.current_version(conn,pid),request_id=request,
+        node_id=node_id,title=item['title'],path=data['path'],parent_id=parent,replace=bool(current),
+    )
     for level in [level for level in parents if level>=data['level']]:
         parents.pop(level)
     parents[data['level']]=node_id
-    result=outline._write_version(conn,pid,graph['version'],request,nodes,graph['links'],source='manuscript_import')
-    if result['nodes']:
-        text='\n'.join(f'{i}. {n["title"]}' for i,n in enumerate(result['nodes'],1))
-        content_versions.preserve_legacy_baseline(conn,pid,'outline')
-        content_versions.save_content(conn,pid,'outline','',text,source='manuscript_import')
-    return {'id':node_id,'version':result['version'],'path':data['path']}
+    return result
 
 
 def _file_text(content,images,pid,conn,path):
@@ -317,9 +307,11 @@ def _write(conn,storage,pid,bid,item,decision,request,images,parents,markers,pre
         payload={'term':item['title'],'definition':data['definition'],'aliases':''}
         if not current:
             return project_resources.add_term(conn,pid,payload)
-        conn.execute('UPDATE terms SET definition=?,version=version+1 WHERE project_id=? AND id=?',(data['definition'],pid,current['id']))
-        project_resources.touch(conn,pid)
-        return {'id':current['id'],'version':current['version']+1}
+        result = term_comparison.write_imported_term(
+            conn, pid, current['id'], expected_version=current['version'], definition=data['definition'],
+            request_id=request, batch_id=bid, evidence=item['evidence'],
+        )
+        return {'id':result['id'],'version':result['version']}
     if kind=='corpus':
         result=project_resources.add_corpus(conn,pid,{'title':item['title'],'content':data['text'],'source':_sources(item)})
         return {k:result[k] for k in ('id','version')}

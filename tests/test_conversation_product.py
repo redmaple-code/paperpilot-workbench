@@ -1,9 +1,13 @@
 """Regression coverage for the managed Red Maple workspace and author decisions."""
 import base64
 import json
+import re
 import threading
 import time
 import uuid
+
+import pytest
+from fastapi import HTTPException
 
 import app
 from tests.test_agent_conversations import payload, wait_run
@@ -43,8 +47,13 @@ def test_directory_covers_all_requirements_and_old_names(client):
     pid,cid=workspace(client)
     items=client.get(f'/api/projects/{pid}/agent/tools').json()['items']
     assert len(items)==37 and len({i['id'] for i in items})==37
+    assert all(item['standalone_path'] == '/modules/' + item['id'] for item in items)
     assert {r for item in items for r in item['requirement_ids']}=={f'REQ-{i:03}' for i in range(1,28) if i!=12}
     assert [item['route'] for item in items if item['id']=='innovations'] == ['innovations']
+    corpus = next(item for item in items if item['id'] == 'corpus')
+    assert (corpus['route'], corpus['standalone_path'], corpus['module']) == (
+        'knowledge/corpus', '/modules/corpus', 'knowledge',
+    )
     results=client.get(f'/api/projects/{pid}/agent/tools',params={'query':'结果数据'}).json()['items']
     assert [item['route'] for item in results]==['visual/results']
     own=client.get(f'/api/projects/{pid}/agent/tools',params={'query':'已有论文导入'}).json()['items']
@@ -54,6 +63,28 @@ def test_directory_covers_all_requirements_and_old_names(client):
     assert reused['id']=='domain' and reused['route']=='knowledge/shared'
     history=client.get(f'/api/projects/{pid}/agent/tools',params={'query':'历史'}).json()['items']
     assert {'versions','tasks'} <= {item['id'] for item in history}
+
+
+def test_standalone_module_routes_mount_existing_components():
+    from paperpilot.services.workspace_catalog import ENTRIES
+
+    workspace = app.index()
+    for entry in ENTRIES:
+        key = entry['id']
+        page = app.module_page(key)
+        if key == 'innovations':
+            assert page == app.innovation_page()
+            assert 'id="standaloneInnovations"' in page
+            continue
+        body = re.search(r'<body data-module-id="[^>]+">', page)
+        assert body is not None, key
+        assert f'data-module-id="{key}"' in body.group()
+        view = 'planning/startup' if key == 'research' else entry['route']
+        assert f'data-module-view="{view}"' in body.group()
+        assert page.replace(body.group(), '<body>', 1) == workspace
+    with pytest.raises(HTTPException) as error:
+        app.module_page('unknown')
+    assert error.value.status_code == 404
 
 
 def test_author_decision_requires_display_and_replays_atomically(client):

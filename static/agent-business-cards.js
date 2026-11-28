@@ -11,7 +11,7 @@
     if(diff.fields)return diff.fields.map(field=>`${field.label}\n${field.before ? '原方案\n'+field.before+'\n' : ''}新方案\n${field.after}`).join('\n\n')+'\n\n'+diff.effect;
     if(diff.operations)return diff.operations.map((op,i)=>`${i+1}. ${{add_node:"新增",update_node:"修改",delete_node:"删除"}[op.op]||op.op} ${op.node?.title||op.changes?.title||op.id||"节点"}${op.changes?.purpose?'：'+op.changes.purpose:''}`).join("\n");
     if(diff.new_resource)return Object.values(diff.new_resource).join("\n")+"\n"+diff.effect+(diff.existing_same_name?.length?"\n已有同名定义：\n"+diff.existing_same_name.map(r=>r.definition).join("\n"):"");
-    if(typeof diff.after==="string")return `原内容：\n${diff.before||"（空）"}\n\n候选内容：\n${diff.after}\n\n${diff.effect}`;
+    if(typeof diff.after==="string")return [`原内容：\n${diff.before||"（空）"}`,`候选内容：\n${diff.after}`,diff.effect].filter(Boolean).join("\n\n");
     if(diff.after?.nodes)return `节点：${diff.before.nodes.length} → ${diff.after.nodes.length}；关系：${diff.before.edges.length} → ${diff.after.edges.length}\n`+diff.after.nodes.map(n=>n.label).join("\n");
     return [diff.title,diff.doi,diff.access_status,diff.effect].filter(Boolean).join("\n");
   }
@@ -52,7 +52,7 @@
     if(card.source_refs?.length)node.append(el("p",card.source_refs.map(s=>[s.provider,s.query,s.retrieved_at,s.id].filter(Boolean).join(" · ")).join("\n")));
     for(const limit of card.limitations||[])node.append(el("p",limit));
     const scope=el("fieldset");scope.append(el("legend","接受范围"));
-    const operations=card.payload?.operations;
+    const operations=card.kind!=="module_proposal"&&Array.isArray(card.payload?.operations)?card.payload.operations:null;
     if(operations)operations.forEach((op,i)=>{const label=el("label"),input=el("input");input.type="checkbox";input.checked=!card.selection?.selected_indices||card.selection.selected_indices.includes(i);input.value=i;label.append(input,document.createTextNode(op.node?.title||op.changes?.title||op.id||"结构操作"));scope.append(label);});
     if(operations)node.append(scope);
     const previewArea=el("section");previewArea.hidden=true;
@@ -81,7 +81,16 @@
       const selected_indices=operations?[...scope.querySelectorAll("input:checked")].map(i=>Number(i.value)):card.selection?.selected_indices ?? null;
       snapshot=await pp.api(base(card.project_id)+`/actions/${card.id}/preview`,{method:"POST",body:JSON.stringify({...card.selection,selected_indices})});
       if(revision!==selectionRevision){snapshot=null;feedback.textContent='接受范围已变化，请重新预览。';return;}
-      check(card);previewArea.hidden=false;if(planning)planFields(diff,snapshot.diff);else diff.textContent=describe(snapshot.diff);controls.textContent="";
+      check(card);previewArea.hidden=false;
+      if(planning)planFields(diff,snapshot.diff);
+      else if(card.kind==="module_proposal"){
+        const change=snapshot.diff;
+        const textChange=typeof change?.after==="string"&&(change.before==null||typeof change.before==="string")
+          &&Object.keys(change).every(key=>["before","after","effect"].includes(key));
+        diff.textContent=textChange?describe(change):JSON.stringify(change,null,2);
+      }
+      else diff.textContent=describe(snapshot.diff);
+      controls.textContent="";
       node.dataset.previewFingerprint=snapshot.action_fingerprint;
       await pp.api(base(card.project_id)+`/actions/${card.id}/displayed`,{method:'POST',body:JSON.stringify({conversation_id:card.conversation_id,action_fingerprint:snapshot.action_fingerprint})});
       if(revision!==selectionRevision){snapshot=null;feedback.textContent='接受范围已变化，请重新预览。';return;}
@@ -122,7 +131,7 @@
     const li=el("li");li.className="agent-msg assistant business-message";li.dataset.businessProject=card.project_id;li.append(render(card));host.append(li);
   }
   pp.agentBusiness={render,mount};
-  const kinds=["search_result","outline_proposal","logic_proposal","term_proposal","reference_candidate","research_candidate","planning_proposal"];
+  const kinds=["module_proposal","search_result","outline_proposal","logic_proposal","term_proposal","reference_candidate","research_candidate","planning_proposal"];
   for(const kind of kinds){if(pp.agentCards?.register)pp.agentCards.register(kind,render);else (pp.agentCardQueue??=[]).push([kind,render]);}
   async function refresh(){
     const pid=pp.current?.project?.id,cid=conversation();if(!pid||document.hidden)return;

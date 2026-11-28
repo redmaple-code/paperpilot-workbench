@@ -32,6 +32,7 @@
 .paper-tool-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .paper-tool-actions small { color: var(--muted); font-size: 11px; }
 .studio .paper-tool-actions button, .studio .paper-directory-heading button { min-height: 36px; border-radius: 999px; font-size: 12px; }
+.studio .paper-tool-page { display: inline-flex; align-items: center; min-height: 36px; padding: 0 10px; color: var(--ink); font-size: 12px; }
 .paper-directory-status:empty { display: none; }
 .studio.conversation-first .paper-agent-settings #agentSettings { max-height: none; padding: 0; border: 0; }
 .paper-agent-settings .agent-field, .paper-agent-settings .agent-consent { display: flex; gap: 10px; align-items: center; margin: 16px 0; font-size: 13px; }
@@ -64,6 +65,7 @@
   .paper-tool-row { display: block; padding: 16px 0; }
   .paper-tool-actions { margin-top: 12px; justify-content: flex-end; flex-wrap: wrap; }
   .studio .paper-tool-actions button, .studio .paper-directory-heading button { min-height: 44px; }
+  .studio .paper-tool-page { min-height: 44px; }
 }
 .studio .manuscript-import-dialog {
   width: min(1060px, calc(100vw - 32px)); max-height: calc(100dvh - 36px);

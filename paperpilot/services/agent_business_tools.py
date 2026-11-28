@@ -50,7 +50,7 @@ def business_context(args, context):
     conn, pid = context["conn"], context["project_id"]
     project = agent_actions.require_writable(conn, pid)
     return {"project_revision": project["project_revision"], "outline_version": outline.current_version(conn, pid),
-            "logic_version": logic_graph.read_graph(conn, pid)["version"], "workflow_version": workflow.current_snapshot(conn, pid)["version"]}
+            "logic_version": logic_graph.read_graph(conn, pid)["version"], "workflow_version": workflow.conversation_snapshot(conn, pid)["version"]}
 
 
 def propose(operation, args, context):
@@ -88,8 +88,8 @@ def get_tools():
     tools = [Tool("business_search", "检索真实文献并返回有来源与访问状态的卡片；不会永久保存未选结果。",
                   {"type": "object", "properties": {"query": {"type": "string", "maxLength": 240}}, "required": ["query"]}, search),
              Tool("business_context", "读取领域版本；资源/文献用project_revision，结构用对应版本，阶段候选用workflow_version。", {"type": "object", "properties": {}}, business_context),
-             Tool("propose_business", "创建业务提案，先用business_context读取版本。operation=planning时用workflow_version，payload为{stage_id,fields,mode:'draft'或'confirm',revise:布尔}，通过对话形成方案供作者采纳；不能自动确认。",
-                  {**schema, "properties": {**schema["properties"], "operation": {"type": "string", "enum": sorted(agent_actions.OPERATIONS)}}, "required": ["operation", "base_version", "payload"]},
+             Tool("propose_business", "创建业务提案，先用business_context读取版本。operation=planning时用workflow_version，payload为{stage_id,fields,mode:'draft'或'confirm',revise:布尔}，通过对话形成方案供作者采纳。work_item 使用 workflow_version 和 {item_id,status}。domain_copy 使用 project_revision 和 {resource_id,resource_version}。compile 使用 project_revision 和 {purpose,draft_source?,snapshot_id?,candidate_id?}。",
+                  {**schema, "properties": {**schema["properties"], "operation": {"type": "string", "enum": agent_actions.OPERATIONS}}, "required": ["operation", "base_version", "payload"]},
                   lambda args, context: propose(args["operation"], args, context), side_effect=WRITE_CANDIDATE),
              Tool("propose_outline", "提出大纲修改，作者预览并明确采纳后才应用。", schema, propose_outline, side_effect=WRITE_CANDIDATE)]
     for kind in ["logic", "term", "corpus", "research"]:

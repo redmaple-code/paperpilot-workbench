@@ -8,6 +8,22 @@ from datetime import datetime, timezone
 from typing import Any
 
 from paperpilot.services.project_errors import ProjectServiceError
+from paperpilot.services.agent_module_context import InputProvider, ModuleInput
+
+
+from paperpilot.services import agent_module_tasks
+
+MODULE_TASK = agent_module_tasks.ModuleTask("logic", "论证图修改建议", "structure")
+
+
+def _agent_input(conn, scope):
+    graph = read_graph(conn, scope.project_id)
+    if graph["version"] or graph["nodes"] or graph["edges"]:
+        return ModuleInput([{"id": scope.project_id, "version": graph["version"]}], graph)
+
+
+AGENT_INPUT = InputProvider("logic", 1, "论证关系与待核对的证据", "evidence", ("paper", "structure"),
+                            ("turn", "delegate:*", "tool:write_draft"), _agent_input)
 
 
 NODE_KINDS = {"claim", "evidence", "reasoning", "conclusion", "gap"}
@@ -178,6 +194,21 @@ def read_graph(conn: sqlite3.Connection, project_id: str, version: int | None = 
         if not node["legacy_links"]:
             node["legacy_links"] = ",".join(outgoing.get(node["id"], []))
     return {"version": 0, "nodes": nodes, "edges": edges, **_projection(nodes, edges)}
+
+
+def node_resources(conn: sqlite3.Connection, project_id: str) -> dict[str, dict[str, Any]]:
+    """Project the current graph nodes for consumers attaching a versioned link."""
+    graph = read_graph(conn, project_id)
+    return {
+        node["id"]: {
+            "label": node["label"],
+            "details": node["details"],
+            "version": graph["version"] or 1,
+            "status": "active",
+            "node_status": node["status"],
+        }
+        for node in sorted(graph["nodes"], key=lambda node: node["label"])
+    }
 
 
 def save_graph(

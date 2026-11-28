@@ -22,6 +22,13 @@ class AuthorDecisionIn(BaseModel):
 def create_router(database, project_read, adapters, search, search_cards):
     router = APIRouter(prefix="/api/projects/{project_id}/agent", tags=["reviewable business actions"])
 
+    def notify_owner(response):
+        event = response.get("event")
+        if event and not response.get("idempotent_replay"):
+            hook = adapters.get(event.get("operation", event["kind"]), {}).get("after_commit")
+            if hook:
+                hook(response)
+
     @contextmanager
     def connection(pid):
         project_read(pid)
@@ -55,10 +62,7 @@ def create_router(database, project_read, adapters, search, search_cards):
             conn.execute('BEGIN IMMEDIATE')
             agent_actions.require_writable(conn,project_id)
             response = agent_author_decisions.resolve(conn,project_id,payload.model_dump(),adapters)
-        if response.get('event'):
-            hook = adapters[response['event']['kind']].get('after_commit')
-            if hook:
-                hook(response)
+        notify_owner(response)
         return response
 
     @router.post("/actions")
@@ -77,9 +81,7 @@ def create_router(database, project_read, adapters, search, search_cards):
     def apply(project_id: str, action_id: str, payload: ActionApplyIn):
         with connection(project_id) as conn:
             response = agent_actions.apply(conn, project_id, action_id, payload.model_dump(), adapters)
-        hook = adapters[response["event"]["kind"]].get("after_commit")
-        if hook:
-            hook(response)
+        notify_owner(response)
         return response
 
     @router.post("/actions/{action_id}/reject")

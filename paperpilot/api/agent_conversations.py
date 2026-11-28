@@ -152,7 +152,7 @@ def create_router(database,project_read,project_write,call_ai):
             return {'run':agent_runtime._public_run(row) if row else None}
     @router.post('/conversations/{conversation_id}/cards/{card_id}/decision')
     def decide(project_id:str,conversation_id:str,card_id:str,payload:CardDecisionIn):
-        with connection(project_id,True) as c:return store.decide_card(c,project_id,conversation_id,card_id,payload.model_dump())
+        with connection(project_id,True) as c:return store.decide_card(c,project_id,conversation_id,card_id,payload.model_dump(exclude_none=True))
     @router.post('/preview')
     def preview(project_id:str,payload:ConversationPreviewIn):
         with connection(project_id) as c:return {k:v for k,v in agent_runtime.preview(c,project_id,payload.model_dump()).items() if not k.startswith('_')}
@@ -161,7 +161,13 @@ def create_router(database,project_read,project_write,call_ai):
         with connection(project_id,True) as c:return dispatch(c,tasks,agent_runtime.start(c,project_id,payload.model_dump()))
     @router.get('/runs')
     def runs(project_id:str):
-        with connection(project_id) as c:return [agent_runtime._public_run(r) for r in c.execute('SELECT * FROM agent_runs WHERE project_id=? ORDER BY created_at DESC LIMIT 20',(project_id,))]
+        with connection(project_id) as c:
+            items = []
+            for row in c.execute("SELECT * FROM agent_runs WHERE project_id=? ORDER BY created_at DESC,rowid DESC LIMIT 50",(project_id,)):
+                info = agent_runtime._public_run(row)
+                info["output_ids"] = [r[0] for r in c.execute("SELECT candidate_id FROM agent_module_candidates WHERE run_id=? ORDER BY rowid",(row["id"],))]
+                items.append(info)
+            return items
     @router.get('/runs/{run_id}')
     def run(project_id:str,run_id:str,after_seq:int=Query(0,ge=0)):
         with connection(project_id) as c:return agent_runtime.get_run(c,project_id,run_id,after_seq)

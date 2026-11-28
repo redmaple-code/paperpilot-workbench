@@ -10,6 +10,28 @@ from datetime import datetime, timezone
 from typing import Any
 
 from paperpilot.services.project_errors import ProjectServiceError
+from paperpilot.services.agent_module_context import InputProvider, ModuleInput
+from paperpilot.services import agent_module_context, content_versions, logic_graph
+
+
+def _agent_input(conn, scope):
+    graph = writing_view(
+        conn, scope.project_id, file_path=scope.file_path if scope.purpose == "paper" else "",
+        node_ids=(scope.selected_ids or {}).get("outline"),
+    )
+    if graph["version"] or graph["nodes"] or graph["legacy_text"]:
+        return ModuleInput([{"id": scope.project_id, "version": graph["version"]}], graph)
+
+
+def _legacy_agent_input(conn, scope):
+    graph = read_outline(conn, scope.project_id)
+    if graph["version"] or graph["legacy_text"]:
+        return ModuleInput([{"id": scope.project_id, "version": graph["version"]}], graph)
+
+
+AGENT_INPUT = InputProvider("outline", 2, "章节大纲与目标", "constraint", ("paper", "structure"),
+                            ("turn", "delegate:*", "tool:write_draft"), _agent_input,
+                            legacy_readers=((1, _legacy_agent_input),))
 
 
 def _now() -> str:
@@ -102,6 +124,8 @@ def _resource_state(
     project_id: str,
     resource_type: str,
     resource_id: str,
+    *,
+    logic_resources: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if resource_type == "file":
         row = conn.execute(
@@ -157,19 +181,10 @@ def _resource_state(
                 ),
             }
     elif resource_type == "logic_node":
-        row = conn.execute(
-            "SELECT label FROM logic_nodes WHERE project_id=? AND id=?",
-            (project_id, resource_id),
-        ).fetchone()
-        if row:
-            version_row = conn.execute(
-                "SELECT MAX(version) AS version FROM logic_graph_versions WHERE project_id=?",
-                (project_id,),
-            ).fetchone()
-            return {
-                "label": row["label"], "version": int(version_row["version"] or 1),
-                "status": "active",
-            }
+        if logic_resources is None:
+            logic_resources = logic_graph.node_resources(conn, project_id)
+        if resource_id in logic_resources:
+            return logic_resources[resource_id]
     else:
         raise ProjectServiceError(422, "outline_resource_type_invalid", "不支持的大纲资源类型。")
     return {
@@ -200,19 +215,22 @@ def list_linkable_resources(conn: sqlite3.Connection, project_id: str) -> list[d
         state = _resource_state(conn, project_id, "reference", row["reference_id"])
         if state["status"] == "active":
             resources.append({"resource_type": "reference", "resource_id": row["reference_id"], **state})
-    for row in conn.execute("SELECT id FROM logic_nodes WHERE project_id=? ORDER BY label", (project_id,)):
-        state = _resource_state(conn, project_id, "logic_node", row["id"])
-        resources.append({"resource_type": "logic_node", "resource_id": row["id"], **state})
+    for node_id, state in logic_graph.node_resources(conn, project_id).items():
+        resources.append({"resource_type": "logic_node", "resource_id": node_id, **state})
     return resources
 
 
 def _project_links(conn: sqlite3.Connection, project_id: str, links: list[dict[str, Any]]) -> list[dict[str, Any]]:
     projected: list[dict[str, Any]] = []
+    logic_resources = logic_graph.node_resources(conn, project_id) if any(
+        link.get("resource_type") == "logic_node" for link in links
+    ) else None
     for link in links:
         try:
             state = _resource_state(
                 conn, project_id, str(link.get("resource_type") or ""),
                 str(link.get("resource_id") or ""),
+                logic_resources=logic_resources,
             )
         except ProjectServiceError:
             state = {
@@ -244,6 +262,50 @@ def read_outline(conn: sqlite3.Connection, project_id: str, version: int | None 
     for node in nodes:
         node["links"] = [link for link in links if link.get("node_id") == node["id"]]
     return {"version": int(row["version"]), "source": row["source"], "nodes": nodes, "links": links, "legacy_text": ""}
+
+
+def writing_view(conn, project_id, *, file_path="", node_ids=None):
+    """Use the current structured outline, scoped to a known writing target when possible."""
+    graph = read_outline(conn, project_id)
+    if not graph["version"] and node_ids is None:
+        return graph
+    if node_ids is None:
+        node_ids = {
+            node["id"] for node in graph["nodes"] if file_path and node.get("source_anchor") == file_path
+        } | {
+            link["node_id"] for link in graph["links"]
+            if file_path and link.get("resource_type") == "file"
+            and link.get("resource_id") == file_path and link["status"] in {"active", "stale"}
+        }
+        if not node_ids:
+            return graph
+    selected = set(node_ids)
+    nodes = [node for node in graph["nodes"] if node["id"] in selected]
+    if len(nodes) != len(selected):
+        raise ProjectServiceError(422, "outline_node_missing", "所选节点不属于当前大纲，请刷新节点列表。")
+    return {**graph, "nodes": nodes, "links": [link for link in graph["links"] if link.get("node_id") in selected]}
+
+
+def describe_version(conn, project_id, graph):
+    version = graph["version"]
+    # Existing Traceify versions already store the originating run.
+    historical = (("outline", project_id, version - 1),) if graph["source"] == "traceify_proposal" else ()
+    return agent_module_context.describe_artifact(
+        conn, project_id, ("outline", str(version), version), historical_refs=historical,
+    )
+
+
+def inherit_sources(conn, project_id, origin, base_version, version, used, title):
+    target = ("outline", str(version), version)
+    agent_module_context.inherit_artifact(
+        conn, project_id, origin, target, historical_refs=(("outline", project_id, base_version),),
+    )
+    agent_module_context.record_usage(conn, project_id, used, *target, title)
+
+
+def record_action_result(conn, project_id, origin, result, used):
+    agent_module_context.restore_candidate_origin(conn, project_id, origin)
+    inherit_sources(conn, project_id, origin, origin[2], result["version"], used, "已采纳大纲")
 
 
 def list_versions(conn: sqlite3.Connection, project_id: str, limit: int = 20) -> list[dict[str, Any]]:
@@ -373,6 +435,36 @@ def _write_version(conn: sqlite3.Connection, project_id: str, base_version: int,
     return {"version": version, "source": source, "nodes": normalized, "links": links, "legacy_text": ""}
 
 
+def write_import_section(conn, project_id, *, base_version, request_id, node_id, title, path, parent_id=None, replace=False):
+    """Write an imported section and its legacy text projection in the caller's transaction."""
+    payload = dict(base_version=base_version, node_id=node_id, title=title, path=path,
+                   parent_id=parent_id, replace=replace)
+    digest, prior = _request_begin(conn, project_id, request_id, "manuscript_import", payload)
+    if prior is not None:
+        return prior
+    graph = read_outline(conn, project_id)
+    if graph["version"] != base_version:
+        raise ProjectServiceError(409, "outline_conflict", "大纲基础版本已变化，请重新预览稿件。")
+    node = {
+        "id": node_id, "title": title, "source_anchor": path, "source_status": "active",
+        "source_version": content_versions.current_version(conn, project_id, "file", path),
+    }
+    if replace:
+        existing = next((item for item in graph["nodes"] if item["id"] == node_id), None)
+        if existing is None:
+            raise ProjectServiceError(404, "outline_node_missing", "稿件采纳的目标节点已不存在。")
+        existing.update(node)
+    else:
+        graph["nodes"].append({**node, "position": len(graph["nodes"]), "parent_id": parent_id, "status": "draft"})
+    saved = _write_version(conn, project_id, base_version, request_id, graph["nodes"], graph["links"],
+                           source="manuscript_import")
+    text = "\n".join(f'{i}. {item["title"]}' for i, item in enumerate(saved["nodes"], 1))
+    content_versions.preserve_legacy_baseline(conn, project_id, "outline")
+    content_versions.save_content(conn, project_id, "outline", "", text, source="manuscript_import")
+    result = {"id": node_id, "version": saved["version"], "path": path}
+    return _request_finish(conn, project_id, request_id, "manuscript_import", digest, result)
+
+
 def node_command(conn: sqlite3.Connection, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     digest,replay=_request_begin(conn,project_id,payload["request_id"],"node_command",payload)
     if replay is not None:return replay
@@ -448,20 +540,31 @@ def create_candidate(conn: sqlite3.Connection, project_id: str, payload: dict[st
 
 
 def decide_candidate(conn: sqlite3.Connection, project_id: str, candidate_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    from paperpilot.services import innovation_points
-    _reject_managed_request_id(conn,project_id,payload["request_id"])
+    request_id = payload["request_id"]
     row = conn.execute("SELECT * FROM outline_candidates WHERE id=? AND project_id=?", (candidate_id, project_id)).fetchone()
     if row is None:
         raise ProjectServiceError(404, "outline_candidate_missing", "大纲候选不存在。")
+    identity = {"candidate_id": candidate_id, **payload}
     if row["status"] != "candidate":
+        if row["decision_request_id"] == request_id:
+            receipt = conn.execute("SELECT result_json FROM outline_command_requests WHERE project_id=? AND request_id=?",
+                                   (project_id, request_id)).fetchone()
+            if receipt:
+                _, prior = _request_begin(conn, project_id, request_id, "candidate_decision", identity)
+                return {**prior, "idempotent_replay": True}
+            if row["decision_json"] and json.loads(row["decision_json"]) != payload:
+                raise ProjectServiceError(409, "outline_request_id_conflict", "请求编号已用于其他大纲决定。")
+        else:
+            _reject_managed_request_id(conn, project_id, request_id)
         return dict(row) | {"operations": json.loads(row["operations_json"] or "[]"), "idempotent_replay": True}
+    digest, _ = _request_begin(conn, project_id, request_id, "candidate_decision", identity)
+    base_version = int(row["base_version"])
     if payload["decision"] == "reject":
         status = "rejected"; result = {"status": status, "version": current_version(conn, project_id)}
     else:
-        innovation_refs = innovation_points.usage_references(conn, project_id, "outline_candidate", candidate_id)
-        if not innovation_points.references_current(conn, project_id, innovation_refs):
-            raise ProjectServiceError(409, "innovation_context_stale", "论文创新点已更新，请重新预览大纲建议。")
-        if current_version(conn, project_id) != int(row["base_version"]) or int(payload["base_version"]) != int(row["base_version"]):
+        run_id = json.loads(row['origin_json'] or '{}').get('agent_run_id')
+        used = agent_module_context.candidate_usage(conn, project_id, "outline_candidate", candidate_id, run_id)
+        if current_version(conn, project_id) != base_version or int(payload["base_version"]) != base_version:
             raise ProjectServiceError(409, "outline_candidate_stale", "AI 候选基线已过期，不能直接应用。")
         operations = json.loads(row["operations_json"] or "[]")
         if payload['decision'] == 'partial_apply':
@@ -485,14 +588,21 @@ def decide_candidate(conn: sqlite3.Connection, project_id: str, candidate_id: st
                 nodes = [item for item in nodes if item["id"] != operation.get("id")]
             else:
                 raise ProjectServiceError(422, "outline_candidate_invalid", "不支持的大纲候选操作。")
-        result = _write_version(conn, project_id, int(row["base_version"]), payload["request_id"], nodes, links, source="ai_candidate")
-        innovation_points.record_usage(conn, project_id, innovation_refs, "outline", str(result["version"]),
-                                       result["version"], "已采纳大纲")
+        surviving = {node["id"] for node in nodes}
+        links = [link for link in links if link.get("node_id") in surviving]
+        origin = ("outline_candidate", candidate_id, base_version)
+        agent_module_context.restore_candidate_origin(conn, project_id, origin)
+        if run_id:
+            agent_module_context.bind_artifact_run(conn, project_id, origin, run_id)
+        result = _write_version(conn, project_id, base_version, request_id, nodes, links, source="ai_candidate")
+        inherit_sources(conn, project_id, origin, base_version, result["version"], used, "已采纳大纲")
         status = "partially_applied" if payload["decision"] == "partial_apply" else "applied"
         result = {"status": status, **result}
     decision_json = _dump(payload)
-    conn.execute("UPDATE outline_candidates SET status=?,decision_request_id=?,decision_json=?,decided_at=? WHERE id=?", (status, payload["request_id"], decision_json, _now(), candidate_id))
-    return {"id": candidate_id, "project_id": project_id, "operations": json.loads(row["operations_json"] or "[]"), "idempotent_replay": False, **result}
+    conn.execute("UPDATE outline_candidates SET status=?,decision_request_id=?,decision_json=?,decided_at=? WHERE id=?", (status, request_id, decision_json, _now(), candidate_id))
+    response = {"id": candidate_id, "project_id": project_id, "operations": json.loads(row["operations_json"] or "[]"),
+                "idempotent_replay": False, **result}
+    return _request_finish(conn, project_id, request_id, "candidate_decision", digest, response)
 
 
 def save_local_draft(conn: sqlite3.Connection, project_id: str, draft_key: str, base_version: int, content: dict[str, Any]) -> dict[str, Any]:

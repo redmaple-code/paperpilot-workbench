@@ -623,3 +623,18 @@ def analyze(conn: sqlite3.Connection, project_id: str, content: str | None = Non
         },
     }
 
+
+def agent_diagnostics(conn, scope):
+    from paperpilot.services import agent_conversations
+    rows = conn.execute("""SELECT * FROM citation_check_runs WHERE project_id=? AND expires_at>?
+                           ORDER BY created_at DESC,id LIMIT 10""", (scope.project_id,agent_conversations.stamp()))
+    records = []
+    for row in rows:
+        report = citation_run_payload(conn, row)
+        if report["stale"]:
+            continue
+        records.append({"id":row["id"],"version":report["source_version"],"file":row["target_path"],
+                        "fingerprint":report["dependency_fingerprint"],"summary":report.get("summary",{}),
+                        "claims":[{k:f[k] for k in ("id","status","support_status") if k in f}
+                                  for f in report.get("claims",[])][:40]})
+    return records

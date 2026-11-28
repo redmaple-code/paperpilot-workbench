@@ -98,8 +98,10 @@ def create(conn,project_id,title='新会话',parent_id='',module_key=''):
         if (module_key and module_key not in MODULES) or not parent_id:
             raise ProjectServiceError(422, 'invalid_agent_module', '请选择论文总对话下的有效模块。')
         parent = get(conn, project_id, parent_id)
-        if parent['module_key'] != 'paper' or parent['parent_id']:
-            raise ProjectServiceError(422, 'invalid_agent_parent', '模块子对话必须关联本论文的总对话。')
+        paper_parent = parent['module_key'] == 'paper' and not parent['parent_id']
+        outline_topic = not module_key and parent['module_key'] == 'outline' and parent['parent_id']
+        if not paper_parent and not outline_topic:
+            raise ProjectServiceError(422, 'invalid_agent_parent', '请选择本论文的总对话或章节大纲作为会话所属位置。')
     cid=uuid.uuid4().hex;now=stamp()
     with conn:
         if module_key:
@@ -155,18 +157,23 @@ def identity(conversation):
 def bind_request(conn, pid, payload):
     payload = dict(payload)
     cid = payload.get('conversation_id')
-    role = identity(get(conn,pid,cid)) if cid else {}
+    conversation = get(conn,pid,cid) if cid else {}
+    role = identity(conversation)
+    outline_topic = role.get('module_key') == 'topic' and get(conn,pid,conversation['parent_id'])['module_key'] == 'outline'
+    if role.get('module_key') == 'outline' or outline_topic:
+        payload['stage_id'] = 'STAGE-02'
+        payload['structure_mode'] = payload.get('structure_mode') or 'discussion'
     if role:
         payload['research_profile'] = 'scholar_apprentice' if role['module_key']=='research' else ''
         if role.get('stage_id'):
             payload['stage_id'] = role['stage_id']
         if role['module_key'] == 'paper':
             from paperpilot.services.plan_state import plan_from_snapshot
-            from paperpilot.services.workflow import current_snapshot
+            from paperpilot.services.workflow import conversation_snapshot
             from paperpilot.services.agent_runtime import _writing_intent
-            plan = plan_from_snapshot(current_snapshot(conn, pid))
+            plan = plan_from_snapshot(conversation_snapshot(conn, pid))
             payload['stage_id'] = plan['stages'][plan['current_index']]['id']
-            if payload['stage_id'] == 'STAGE-01' and not _writing_intent(payload.get('instruction', '')):
+            if plan['status'] != 'not_started' and payload['stage_id'] == 'STAGE-01' and not _writing_intent(payload.get('instruction', '')):
                 payload['research_profile'] = 'scholar_apprentice'
     return payload
 
@@ -195,12 +202,42 @@ def list_all(conn,project_id):
 
 
 def append_message(conn,project_id,cid,role,text='',cards=None,context=None,run_id=''):
+    origin = run_id or (context or {}).get('parent_run_id')
+    if origin and cards:
+        from paperpilot.services.agent_module_context import remember_candidates
+        remember_candidates(conn, origin, cards)
     seq=conn.execute('SELECT COALESCE(MAX(seq),0)+1 FROM agent_messages WHERE conversation_id=?',(cid,)).fetchone()[0]
     mid=uuid.uuid4().hex
     conn.execute('INSERT INTO agent_messages(id,project_id,conversation_id,seq,role,text,cards_json,context_json,run_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
                  (mid,project_id,cid,seq,role,text,compact(cards or []),compact(context or {}),run_id,stamp()))
     conn.execute('UPDATE agent_conversations SET revision=revision+1,updated_at=? WHERE id=?',(stamp(),cid))
     return mid
+
+
+def source_messages(conn, project_id, *, message_id=None, user_run_id=None, limit=25):
+    condition = "project_id=? AND role IN ('user','assistant') AND text<>''"
+    args = [project_id]
+    if message_id is not None:
+        condition += " AND id=?"
+        args.append(message_id)
+    if user_run_id is not None:
+        condition += " AND run_id=? AND role='user'"
+        args.append(user_run_id)
+    return [dict(row) for row in conn.execute(f"""SELECT id,seq,text FROM agent_messages WHERE {condition}
+        ORDER BY created_at DESC,seq DESC,id LIMIT ?""", (*args, limit))]
+
+
+def stage_messages(conn, project_id, stage_id):
+    rows = conn.execute("""SELECT m.id,m.conversation_id,m.seq,m.role,m.text,m.created_at,m.context_json,
+        r.created_at AS run_created_at FROM agent_messages m
+        LEFT JOIN agent_runs r ON r.id=m.run_id AND r.project_id=m.project_id
+        WHERE m.project_id=? AND m.role IN ('user','assistant') AND (r.stage_id=? OR m.run_id='')
+        ORDER BY m.created_at,m.conversation_id,m.seq""", (project_id, stage_id))
+    for row in rows:
+        item = dict(row)
+        item["context"] = json.loads(item.pop("context_json"))
+        if not item["context"].get("action_id") and item["context"].get("stage_id", "STAGE-01") == stage_id:
+            yield item
 
 
 def messages(conn,pid,cid,cursor=0,limit=50,tail=False,before_seq=None):
@@ -273,19 +310,38 @@ def finish_message(conn,row,result,status,error=''):
 
 
 def decide_card(conn,pid,cid,card_id,payload):
+    from paperpilot.services import agent_actions, agent_module_context, editor
     get(conn,pid,cid)
     card=None
-    for row in conn.execute('SELECT cards_json FROM agent_messages WHERE project_id=? AND conversation_id=?',(pid,cid)):
+    for row in conn.execute('SELECT cards_json,run_id,context_json FROM agent_messages WHERE project_id=? AND conversation_id=?',(pid,cid)):
         card=next((c for c in json.loads(row['cards_json']) if c['id']==card_id),None)
         if card:break
     if card is None:raise ProjectServiceError(404,'card_not_found','此会话没有这条候选。')
     target=card.get('target') if isinstance(card.get('target'),dict) else {}
+    application = payload.get('application')
+    if application and (payload['action'] != 'applied' or card.get('kind') != 'draft' or not target.get('file_path')):
+        raise ProjectServiceError(422, 'invalid_application', '只有已审阅并指定目标文件的正文草稿可以写入。')
     if payload['action'] in ('accepted','applied') and target.get('file_path')!=payload.get('file_path'):
         raise ProjectServiceError(409,'target_changed','候选目标已变化，未记录错误应用。')
     with conn:
-        old=conn.execute('SELECT action FROM agent_card_decisions WHERE project_id=? AND conversation_id=? AND card_id=?',(pid,cid,card_id)).fetchone()
+        if not conn.in_transaction:conn.execute('BEGIN IMMEDIATE')
+        agent_actions.require_writable(conn, pid)
+        old=conn.execute('SELECT action,target_json FROM agent_card_decisions WHERE project_id=? AND conversation_id=? AND card_id=?',(pid,cid,card_id)).fetchone()
+        if old and old['action'] == payload['action']:
+            previous = json.loads(old['target_json'])
+            receipt = previous.pop('receipt', None)
+            if application and (not receipt or previous != payload):
+                raise ProjectServiceError(409, 'decision_conflict', '这条候选已有应用记录，请查看已保存的版本。')
+            return {'ok':True,'action':old['action'],'card_id':card_id,'idempotent_replay':True, **({'receipt':receipt} if receipt else {})}
         if old and old['action']!=payload['action'] and not (old['action']=='accepted' and payload['action'] in ('applied','rejected')):
             raise ProjectServiceError(409,'decision_conflict','候选已经有不同决定，请先核对。')
+        if payload['action'] in ('accepted','applied'):
+            used = agent_module_context.require_run_current(conn, pid, row['run_id'] or json.loads(row['context_json']).get('parent_run_id'), card_id)
+        receipt = None
+        if application:
+            receipt = editor.apply_agent_draft(conn, pid, card, payload)
+            agent_module_context.record_usage(conn, pid, used, 'file', receipt['path'], receipt['version'], '已采纳的正文草稿')
+            payload = {**payload, 'receipt':receipt}
         conn.execute('INSERT INTO agent_card_decisions VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,conversation_id,card_id) DO UPDATE SET action=excluded.action,target_json=excluded.target_json,created_at=excluded.created_at',
                      (pid,cid,card_id,payload['action'],compact(payload),stamp()))
-    return {'ok':True,'action':payload['action'],'card_id':card_id}
+    return {'ok':True,'action':payload['action'],'card_id':card_id, **({'receipt':receipt} if receipt else {})}

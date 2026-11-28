@@ -2,28 +2,35 @@
 
 这是一个运行在本机的论文写作 MVP：论文工程、SQLite 数据、编辑器和编译服务均在本机运行；AI 通过可切换的 OpenAI 兼容接口调用。
 
-## 使用入口
+## 前端开发声明
 
-- 论文总对话用于讨论、写作和调用论文工具。
-- 模块测试版可用 `?view=module` 打开独立工具页面。
-- 进度和作者验收待办见 [任务表](docs/task-tracker.xlsx)。
+PaperPilot 前端以当前项目根目录的 FastAPI、`static/` 和红枫 Agent 实现统一开发。模块测试与对话产品是同一应用的两类入口。默认产品入口为 `/#chat`。
+
+PaperPilot 维护一个红枫 Agent 运行时。独立页、总对话和后台模型任务共用发送授权、运行记录和恢复。业务模块按接口提供版本化材料、工具和待审候选，作者采纳后由所有者提交。其他开发会话从[模块契约](docs/handoff/project-development/DEVELOPMENT-MANUAL-v1.md#agent-与模块契约)、[37 项模块迁移表](docs/handoff/project-development/AGENT-INTEGRATION-UPDATE-PLAN.md)和[验证记录](docs/handoff/project-development/FRONTEND-MODULE-MIGRATION.md#验证记录)接续。
+
+- **模块测试版**优先在同一应用的独立子页完成模块主流程。目录的 37 项入口统一使用 `/modules/<目录ID>?project=<论文ID>`。[模块测试版规范](docs/handoff/project-development/FRONTEND-MODULE-TEST.md) · [功能前端表](docs/handoff/project-development/FRONTEND-MODULE-STATUS.md)
+- **对话产品版**用于论文总对话、Agent 委托和成果审阅。模块可从「资料与工具」打开独立页。[对话产品版规范](docs/handoff/project-development/FRONTEND-CONVERSATION.md)
+
+开发代理须先获得用户明确授权，才可为前端验证启动服务、打开页面或运行浏览器测试。跨会话开发从[独立子页迁移台账](docs/handoff/project-development/FRONTEND-MODULE-MIGRATION.md)接续。旧实例和源码口径见[统一前端基准](docs/handoff/project-development/FRONTEND-BASELINE.md)。
+
+模块接口、迁移结果与验证见[交接包](docs/handoff/README.md)。剩余事项见[任务表](docs/task-tracker.xlsx)。
 
 ## 启动
 
 1. 安装依赖：`pip install -r requirements.txt`
-2. 在 `.env` 配置 `PWA_AI_BASE_URL`、`PWA_AI_API_KEY`、`PWA_AI_MODEL` 和可选的 `PWA_AI_TIMEOUT`。
+2. 按需配置 `PWA_AI_BASE_URL`、`PWA_AI_MODEL` 和 `PWA_AI_TIMEOUT`。模型提供方密钥可通过环境变量 `PWA_AI_API_KEY` 提供。
 3. 启动 Docker Desktop，运行 `python scripts/setup_tex_sandbox.py --configure`，自动构建中文 LaTeX、BibTeX/Biber 沙箱并保存本项目启动配置。首次构建会下载工具链；需要时可加 `--apt-mirror mirrors.aliyun.com`。也可自行准备镜像并设置 `PWA_TEX_SANDBOX_IMAGE`。编译容器禁网、只挂载临时构建目录；无可用沙箱时拒绝编译，运行时不会自动拉取镜像。
 4. 启动服务：`python start.py`。已有部署也可继续用 `python -m uvicorn app:app --host 127.0.0.1 --port 8765`，此方式需自行设置 `PWA_TEX_SANDBOX_IMAGE`。
-5. 打开：`http://127.0.0.1:8765/`
+5. 打开 `http://127.0.0.1:8765/#chat`。
 
 论文总对话使用红枫 Agent 基座，需要 Node.js 22.19 或更新版本。首次安装运行 `npm --prefix agent-base ci`。启动后可在同页模型设置中登记、测试并绑定提供方，已测试的默认模型供新建论文继承。已有论文通过模型设置选择绑定。
 
-当前界面以论文总对话为主，专题讨论和稿件、研究图、PDF按需打开。“资料与工具”提供完整功能目录，也可用 Ctrl+K 搜索入口。
+当前界面以论文总对话为主，专题讨论和稿件、研究图、PDF按需打开。“资料与工具”提供完整功能目录，也可用 Ctrl+K 搜索入口。本轮实现与验证
 
 检查真实编译环境：`python scripts/verify_tex_sandbox.py`。此命令在独立临时工程中验证中英文、受管图像、BibTeX 和 Biber，不修改现有论文。
 端到端验证正文编辑、资产插入、构建快照与 PDF 下载：`python tests/verify_real_tex_api.py`，同样使用隔离数据库。
 
-使用自己的 OpenAI 兼容服务地址及模型标识。按本机环境提供 API 密钥。
+论文总对话以该论文已登记、通过能力测试的模型绑定为准。检查 Agent 时，需用同一论文分别核对发送预检、任务运行及工具结果。
 
 ## 已覆盖的 MVP 闭环
 
@@ -81,4 +88,4 @@ python seed_complete_paper.py
 
 进入人工修订模式并保存正文后，选择图像版本，填写可选图注，再点“插入当前正文”。引用会固定为所选版本；之后替换图像不会静默改变已有正文或历史构建。跨论文复用需显式复制，复制后的版本独立演进。
 
-绘图任务、三类输入/图像协议、本地可编辑图形、视觉报告和人工复核已实现并有技术验证。AI 图片与云视觉需要登记能力/费用并逐次授权；费率未知且有金额硬上限时拒绝调用，结果不明先对账。图像/视觉模型按用途独立绑定，保留原写作模型。视觉检查不能证明科学真实性。完整五阶段启动规划已实现并有技术验证；本实现版本由AI复核、未人工核验。文风学习、真实模型质量、其余专项和全产品验收仍需继续。
+绘图任务、三类输入/图像协议、本地可编辑图形、视觉报告和人工复核已实现并有技术验证。AI 图片与云视觉需要登记能力/费用并逐次授权；费率未知且有金额硬上限时拒绝调用，结果不明先对账。图像/视觉模型按用途独立绑定，保留原写作模型。视觉检查不能证明科学真实性。完整五阶段启动规划已实现并有技术验证；本实现版本由AI复核、未人工核验。文风学习、真实模型质量、其余专项和全产品验收仍需继续。当前进展见[模块交接包](docs/handoff/README.md)。

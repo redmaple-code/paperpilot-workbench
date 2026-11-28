@@ -12,6 +12,7 @@ import mimetypes
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -185,6 +186,7 @@ def init_db() -> None:
         from paperpilot.services import manuscript_asset_journal
         manuscript_asset_journal.recover(conn,PROJECTS_DIR)
         agent_runtime.initialize_schema(conn)
+        innovation_points.restore_draft_origins(conn)
         agent_memory.initialize_schema(conn)
         from paperpilot.services import agent_execution
         agent_execution.recover_orphans(conn)
@@ -302,25 +304,12 @@ def _project_payload_from_connection(conn,project_id):
     context_omissions=[]
     for item in corpus:
         source=conn.execute('SELECT version,permission_state,status FROM corpus_source_versions WHERE corpus_id=? ORDER BY version DESC LIMIT 1',(item['id'],)).fetchone()
+        if source:
+            item['version'] = source['version']
         item['context_eligible']=bool(source and source['permission_state']=='authorized' and source['status']=='active')
         if not item['context_eligible']:context_omissions.append({'kind':'语料授权','omitted':1,'reason':item['title']+' 的授权未知、已撤回或版本失效，不会发送。'})
-    refs = [dict(x) for x in conn.execute("SELECT * FROM refs WHERE project_id=? ORDER BY cite_key", (project_id,))]
-    library_refs = []
-    for row in conn.execute(
-        "SELECT reference_id,reference_version,cite_key,citation_snapshot_json,link_status FROM project_reference_links WHERE project_id=? ORDER BY cite_key",
-        (project_id,),
-    ):
-        snapshot = json.loads(row["citation_snapshot_json"] or "{}")
-        library_refs.append({
-            "id": row["reference_id"], "cite_key": row["cite_key"],
-            "title": snapshot.get("title", ""), "authors": snapshot.get("authors", ""),
-            "year": snapshot.get("year", ""), "bibtex": snapshot.get("bibtex", ""),
-            "source_project_id": "", "source_resource_id": row["reference_id"],
-            "reference_version": row["reference_version"],
-            "full_text_presence": snapshot.get("full_text_presence", "metadata_only"),
-            "confidence": snapshot.get("confidence", "lowered"), "link_status": row["link_status"],
-        })
-    refs.extend(library_refs)
+    from paperpilot.services import reference_library
+    refs = reference_library.project_references(conn,project_id)
     logic = [dict(x) for x in conn.execute("SELECT * FROM logic_nodes WHERE project_id=? ORDER BY rowid", (project_id,))]
     workflow_enabled = conn.execute("SELECT 1 FROM workflow_snapshots WHERE project_id=? LIMIT 1", (project_id,)).fetchone() is not None
     setting_view = settings.read(conn, project_id)
@@ -343,6 +332,24 @@ def _project_payload_from_connection(conn,project_id):
 @app.get("/terms", response_class=HTMLResponse)
 def index() -> str:
     return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+
+
+@app.get("/modules/{module_id}", response_class=HTMLResponse)
+def module_page(module_id: str) -> str:
+    from paperpilot.services.workspace_catalog import ENTRIES
+
+    module = next((item for item in ENTRIES if item["id"] == module_id), None)
+    if module is None:
+        raise HTTPException(404, "未找到此模块。")
+    if module_id == "innovations":
+        return innovation_page()
+    view = "planning/startup" if module["route"] == "research" else module["route"]
+    topic = module["module"] if module["task_modules"] else ""
+    config = {
+        "id": module_id, "view": view, "title": module["title"], "topic": topic, "selector": module["selector"],
+    }
+    attrs = " ".join(f'data-module-{key}="{escape(value)}"' for key, value in config.items())
+    return index().replace("<body>", f"<body {attrs}>", 1)
 
 
 @app.get("/conformance", response_class=HTMLResponse)
@@ -1344,10 +1351,9 @@ def get_structured_outline(project_id: str, version: int | None = None) -> dict[
     conn = db()
     try:
         graph = outline_service.read_outline(conn, project_id, version)
-        refs = _innovation_points.usage_references(conn, project_id, "outline", str(graph["version"]), graph["version"])
-        if refs:
-            graph["innovation_refs"] = refs
-            graph["innovation_review_required"] = not _innovation_points.references_current(conn, project_id, refs)
+        graph.update(outline_service.describe_version(conn, project_id, graph))
+        if graph.get("innovation_refs"):
+            graph["innovation_review_required"] = graph.get("review_code") == "innovation_context_stale"
         return graph
     except ProjectServiceError as exc:
         raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
@@ -1730,7 +1736,7 @@ def _logic_suggestion_preview(project_id,payload):
     bundle=project_payload(project_id);conn=db()
     try:
         graph=read_graph(conn,project_id)
-        snapshot=build_ai_context_snapshot(bundle['project'],bundle,workflow=workflow_projection(conn,project_id),task={'action':'term_logic_check','prompt':payload.prompt,'content':json.dumps(graph,ensure_ascii=False)})
+        snapshot=build_ai_context_snapshot(bundle['project'],bundle,conn=conn,workflow=workflow_projection(conn,project_id),module_task=logic_graph.MODULE_TASK,task={'action':'term_logic_check','prompt':payload.prompt,'content':json.dumps(graph,ensure_ascii=False)})
         admission=provider_runtime.request_provider(conn,project_id,snapshot['model'])
         prompt=('检查此论文逻辑图并只返回 JSON 对象 {"operations":[...]}。可用操作：add_node {node:{id,kind,label,details,status}}、update_node {id,changes}、add_edge {edge:{id,from_node_id,to_node_id,edge_type}}、remove_edge {id}。建议须引用现有节点ID；不改变正文，没有建议则operations为空。\n用户补充：'+payload.prompt)
         prompt,_=redact_sensitive_text(prompt);content,_=redact_sensitive_text(json.dumps(graph,ensure_ascii=False))
@@ -1770,8 +1776,9 @@ def create_logic_suggestion(project_id: str, payload: LogicSuggestionIn) -> dict
         raise HTTPException(409,detail={'code':'logic_preflight_required','message':'请先预览接收方、完整数据范围和预算，并明确授权；旧预览不能继续发送。'})
     graph=preview['_graph'];conn=db()
     try:
-        response=provider_runtime.execute_call(conn,project_id,payload.request_id,preview['provider'],'term_logic_check',preview['_prompt'],preview['_content'],context=preview['_context'],
-            max_tokens=preview['max_output_tokens'],max_job_tokens=preview['max_job_tokens'],temporary_key=payload.temporary_key or None,call=call_ai,scope={'preview_fingerprint':preview['preview_fingerprint']},
+        response=agent_module_tasks.text_turn(logic_graph.MODULE_TASK, conn,project_id,payload.request_id,preview['provider'],'term_logic_check',preview['_prompt'],preview['_content'],context=preview['_context'],
+            manifest=next((s["manifest"] for s in preview["sources"] if s.get("kind")=="agent_module_context"), None),
+            max_tokens=preview['max_output_tokens'],max_job_tokens=preview['max_job_tokens'],temporary_key=payload.temporary_key or None,call=call_ai,owner_input=payload.model_dump(exclude={'temporary_key'}),scope={'preview_fingerprint':preview['preview_fingerprint']},
             guard=lambda:_logic_suggestion_preview(project_id,payload)['preview_fingerprint']==preview['preview_fingerprint'])
         if _logic_suggestion_preview(project_id,payload)['preview_fingerprint']!=preview['preview_fingerprint']:
             raise HTTPException(409,detail={'code':'logic_result_stale','message':'生成期间图、资料授权或配置发生变化，结果未保存；请重新预览。'})
@@ -1807,11 +1814,10 @@ def create_logic_suggestion(project_id: str, payload: LogicSuggestionIn) -> dict
                 "INSERT INTO logic_suggestions(id,project_id,request_id,base_version,input_hash,operations_json,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
                 (suggestion_id, project_id, payload.request_id, graph["version"], input_hash, json.dumps(operations, ensure_ascii=False), "pending", stamp),
             )
-            refs = _innovation_points.manifest_references(preview["sources"])
-            if not _innovation_points.references_current(conn, project_id, refs):
-                raise HTTPException(409, detail={"code": "innovation_context_stale", "message": "创新点已变化，请重新生成论证建议。"})
-            _innovation_points.record_usage(conn, project_id, refs, "logic_candidate", suggestion_id,
-                                            graph["version"], "论证建议")
+            agent_module_tasks.link_candidate(conn, project_id, response["agent_run_id"], "logic_candidate",
+                                              suggestion_id, graph["version"], "论证建议")
+    except ProjectServiceError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
     except sqlite3.IntegrityError:
         row = conn.execute("SELECT * FROM logic_suggestions WHERE project_id=? AND request_id=?", (project_id, payload.request_id)).fetchone()
         if row is None:
@@ -1846,9 +1852,6 @@ def decide_logic_suggestion(project_id: str, suggestion_id: str, payload: LogicS
             if payload.decision == "reject":
                 conn.execute("UPDATE logic_suggestions SET status='rejected',decision_request_id=?,decision_json=?,decided_at=? WHERE id=?", (payload.request_id, decision_json, now(), suggestion_id))
                 return {"ok": True, "decision": "reject", "graph": graph}
-            refs = _innovation_points.usage_references(conn, project_id, "logic_candidate", suggestion_id)
-            if not _innovation_points.references_current(conn, project_id, refs):
-                raise ProjectServiceError(409, "innovation_context_stale", "创新点已变化，请重新生成论证建议。")
             if graph["version"] != payload.base_version or int(row["base_version"]) != payload.base_version:
                 raise ProjectServiceError(409, "suggestion_stale", "逻辑图已变化；此建议不能直接应用，请重新生成。")
             operations = json.loads(row["operations_json"] or "[]")
@@ -1859,10 +1862,14 @@ def decide_logic_suggestion(project_id: str, suggestion_id: str, payload: LogicS
                 selected = set(payload.selected_indices)
                 if min(selected) < 0 or max(selected) >= len(operations):
                     raise ProjectServiceError(422, "invalid_selection", "所选建议序号无效。")
+            run_id = logic_graph.MODULE_TASK.run_id(project_id, row["request_id"])
+            if not conn.execute("SELECT 1 FROM agent_runs WHERE id=?", (run_id,)).fetchone():
+                run_id = None
+            used = agent_module_context.candidate_usage(conn, project_id, "logic_candidate", suggestion_id, run_id)
             nodes, edges = apply_operations(graph, operations, selected)
             saved = save_graph(conn, project_id, base_version=payload.base_version, request_id=f"logic-suggestion:{suggestion_id}:{payload.request_id}", nodes=nodes, edges=edges)
-            _innovation_points.record_usage(conn, project_id, refs, "logic", str(saved["version"]),
-                                            saved["version"], "已采纳的论证关系")
+            agent_module_context.record_usage(conn, project_id, used, "logic", str(saved["version"]),
+                                              saved["version"], "已采纳的论证关系")
             _sync_legacy_logic_projection(conn, project_id, saved["nodes"], saved["edges"])
             status = "partially_applied" if payload.decision == "partial_apply" else "applied"
             conn.execute("UPDATE logic_suggestions SET status=?,decision_request_id=?,decision_json=?,decided_at=? WHERE id=?", (status, payload.request_id, decision_json, now(), suggestion_id))
@@ -2220,6 +2227,49 @@ def _prune_build_cache(project_id):
         conn.close()
 
 
+def _queue_compile(conn, project_id, payload):
+    """Admit a build within the caller's write transaction."""
+    request_id = payload.request_id or uuid.uuid4().hex
+    from paperpilot.services import build_queue
+    fingerprint_exclusions = {'request_id'} | (set() if payload.force_rebuild else {'force_rebuild'})
+    request_fingerprint = build_queue.fingerprint(payload.model_dump(exclude=fingerprint_exclusions))
+    if payload.force_rebuild and payload.trigger != 'explicit':
+        raise ProjectServiceError(422, 'invalid_build_force', '自动预览不能强制重建；请在构建历史明确选择重新编译。')
+    replayed = build_queue.replay(conn, project_id, request_id, request_fingerprint)
+    if replayed:
+        frozen = build_snapshots.get(conn, project_id, replayed['snapshot_id'])
+        return {'ok': True, 'log': '已返回原请求对应任务，没有重复提交。', 'build_job': replayed, 'snapshot': frozen,
+            'status_url': f"/api/projects/{project_id}/builds/{replayed['id']}"}
+    project = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+    if project is None:
+        raise ProjectServiceError(404, "project_missing", "项目不存在。")
+    if project['archived']:
+        raise ProjectServiceError(409, 'project_archived', '论文已归档；请先恢复论文，再提交新构建。旧PDF和历史仍可查看。')
+    cleanup = build_snapshots.recover_project_runtime(conn, project_id, PROJECTS_DIR)
+    if any(item['status'] != 'active_owner' and not item['cleanup_verified'] for item in cleanup):
+        raise ProjectServiceError(503, 'runtime_cleanup_pending', '上次编译容器清理尚未核实，请恢复Docker服务并对账后重试；不会追加运行或回退到宿主机。')
+    if payload.snapshot_id:
+        snapshot = build_snapshots.get(conn, project_id, payload.snapshot_id)
+        if not snapshot['manifest'].get('build_profile'):
+            raise ProjectServiceError(409, 'snapshot_environment_unknown', '旧快照缺少固定编译配置，不能自动按当前工具重跑。请先查看历史源码并准备修订草稿，确认后创建新快照。')
+        if snapshot['purpose'] != payload.purpose:
+            raise ProjectServiceError(409, 'build_purpose_mismatch', '构建用途必须与固定快照一致，请选择对应用途后重试；预览不能冒充提交或发布证据。')
+        source = snapshot['manifest'].get('source', {})
+        if (payload.candidate_id and source.get('candidate_id') != payload.candidate_id) or (payload.draft_source and source.get('draft_source') != payload.draft_source):
+            raise ProjectServiceError(409, 'build_source_mismatch', '来源选择与固定快照不一致，请核对原快照或创建新的快照。')
+    else:
+        snapshot = build_snapshots.create(conn, project_id, request_id, payload.purpose, int(project["project_revision"]), asset_storage_root=PROJECTS_DIR, draft_source=payload.draft_source or 'all', candidate_id=payload.candidate_id)
+    citation_result = citation_report(conn, project_id, snapshot=snapshot)
+    logic_result = read_graph(conn, project_id)
+    job = build_snapshots.create_job(conn, project_id, snapshot["id"], request_id, payload.purpose,
+        trigger=payload.trigger, force_rebuild=payload.force_rebuild, max_active=MAX_ACTIVE_BUILDS_PER_PROJECT, request_fingerprint=request_fingerprint, checks={'citations': citation_result, 'logic': logic_result}, asset_storage_root=PROJECTS_DIR)
+    snapshot = build_snapshots.get(conn, project_id, job['snapshot_id'])
+    return {
+        "ok": True, "log": "已复用相同快照/用途的任务。" if job.get('deduplicated') else "构建任务已排队。", "build_job": job, "snapshot": snapshot,
+        "status_url": f"/api/projects/{project_id}/builds/{job['id']}",
+    }
+
+
 @app.post("/api/projects/{project_id}/compile")
 def compile_project(
     project_id: str,
@@ -2229,55 +2279,18 @@ def compile_project(
     project_or_404(project_id)
     payload = payload or CompileIn()
     conn = db()
-    request_id = payload.request_id or uuid.uuid4().hex
-    from paperpilot.services import build_queue
-    fingerprint_exclusions = {'request_id'} | (set() if payload.force_rebuild else {'force_rebuild'})
-    request_fingerprint = build_queue.fingerprint(payload.model_dump(exclude=fingerprint_exclusions))
     try:
         with conn:
             conn.execute('BEGIN IMMEDIATE')
-            if payload.force_rebuild and payload.trigger != 'explicit':
-                raise ProjectServiceError(422, 'invalid_build_force', '自动预览不能强制重建；请在构建历史明确选择重新编译。')
-            replayed = build_queue.replay(conn, project_id, request_id, request_fingerprint)
-            if replayed:
-                frozen = build_snapshots.get(conn, project_id, replayed['snapshot_id'])
-                return {'ok': True, 'log': '已返回原请求对应任务，没有重复提交。', 'build_job': replayed, 'snapshot': frozen,
-                    'status_url': f"/api/projects/{project_id}/builds/{replayed['id']}"}
-            project = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
-            if project is None:
-                raise HTTPException(404, "项目不存在")
-            if project['archived']:
-                raise ProjectServiceError(409, 'project_archived', '论文已归档；请先恢复论文，再提交新构建。旧PDF和历史仍可查看。')
-            cleanup = build_snapshots.recover_project_runtime(conn, project_id, PROJECTS_DIR)
-            if any(item['status'] != 'active_owner' and not item['cleanup_verified'] for item in cleanup):
-                raise ProjectServiceError(503, 'runtime_cleanup_pending', '上次编译容器清理尚未核实，请恢复Docker服务并对账后重试；不会追加运行或回退到宿主机。')
-            if payload.snapshot_id:
-                snapshot = build_snapshots.get(conn, project_id, payload.snapshot_id)
-                if not snapshot['manifest'].get('build_profile'):
-                    raise ProjectServiceError(409, 'snapshot_environment_unknown', '旧快照缺少固定编译配置，不能自动按当前工具重跑。请先查看历史源码并准备修订草稿，确认后创建新快照。')
-                if snapshot['purpose'] != payload.purpose:
-                    raise ProjectServiceError(409, 'build_purpose_mismatch', '构建用途必须与固定快照一致，请选择对应用途后重试；预览不能冒充提交或发布证据。')
-                source = snapshot['manifest'].get('source', {})
-                if (payload.candidate_id and source.get('candidate_id') != payload.candidate_id) or (payload.draft_source and source.get('draft_source') != payload.draft_source):
-                    raise ProjectServiceError(409, 'build_source_mismatch', '来源选择与固定快照不一致，请核对原快照或创建新的快照。')
-            else:
-                snapshot = build_snapshots.create(conn, project_id, request_id, payload.purpose, int(project["project_revision"]), asset_storage_root=PROJECTS_DIR, draft_source=payload.draft_source or 'all', candidate_id=payload.candidate_id)
-            citation_result = citation_report(conn, project_id, snapshot=snapshot)
-            logic_result = read_graph(conn, project_id)
-            job = build_snapshots.create_job(conn, project_id, snapshot["id"], request_id, payload.purpose,
-                trigger=payload.trigger, force_rebuild=payload.force_rebuild, max_active=MAX_ACTIVE_BUILDS_PER_PROJECT, request_fingerprint=request_fingerprint, checks={'citations': citation_result, 'logic': logic_result}, asset_storage_root=PROJECTS_DIR)
-            snapshot = build_snapshots.get(conn, project_id, job['snapshot_id'])
+            result = _queue_compile(conn, project_id, payload)
     except ProjectServiceError as exc:
         raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
     finally:
         conn.close()
 
-    if job['status'] == 'queued':
+    if result['build_job']['status'] == 'queued':
         background_tasks.add_task(execute_build_job, project_id)
-    return {
-        "ok": True, "log": "已复用相同快照/用途的任务。" if job.get('deduplicated') else "构建任务已排队。", "build_job": job, "snapshot": snapshot,
-        "status_url": f"/api/projects/{project_id}/builds/{job['id']}",
-    }
+    return result
 
 
 def _release_stream_pin(database_path, project_id, job_id, lease_id):
@@ -2797,15 +2810,15 @@ def citation_check(project_id: str, payload: CitationCheckIn | None = None) -> d
             if preview["budget_status"] != "within_limit":
                 raise HTTPException(413, detail={"code": "budget_exceeded", "message": "本次语义核验超过任务 token 上限；没有发送内容。"})
             from paperpilot.services import citation_semantic
-            result = provider_runtime.execute_call(conn,project_id,request_id,preview['_provider_snapshot'],'citation_compare',
+            result = agent_module_tasks.text_turn(citation_semantic.MODULE_TASK, conn,project_id,request_id,preview['_provider_snapshot'],'citation_compare',
                 citation_semantic.prompt_for(preview['outbound_preview']),max_tokens=preview['max_output_tokens'],max_job_tokens=preview['max_job_tokens'],
-                temporary_key=check.temporary_key or None,call=call_ai,scope={'source_ids':preview['source_scope'],'preview_fingerprint':preview['preview_fingerprint']},
+                temporary_key=check.temporary_key or None,call=call_ai,owner_input=check.model_dump(exclude={'temporary_key'}),scope={'source_ids':preview['source_scope'],'preview_fingerprint':preview['preview_fingerprint']},
                 guard=lambda:_citation_check_preview(conn,project_id,check)['preview_fingerprint']==preview['preview_fingerprint'])
             current_preview = _citation_check_preview(conn, project_id, check)
             if current_preview["preview_fingerprint"] != preview["preview_fingerprint"]:
                 raise HTTPException(409, detail={"code": "citation_result_stale_after_provider", "message": "模型调用期间正文、来源授权或配置发生变化；结果已丢弃，请重新预览和核验。"})
             analysis_identity = {
-                "mode": "semantic_model", "model": semantic_model,
+                "mode": "semantic_model", "model": semantic_model, "agent_run_id":result["agent_run_id"],
                 "endpoint_host": preview["model"]["endpoint_host"],
                 "profile_id": preview["model"]["profile_id"],
                 "profile_version": preview["model"]["profile_version"],
@@ -2832,13 +2845,15 @@ def citation_check(project_id: str, payload: CitationCheckIn | None = None) -> d
         elif check.preview_fingerprint and check.preview_fingerprint != preview["preview_fingerprint"]:
             raise HTTPException(409, detail={"code": "citation_preview_stale", "message": "输入、来源授权或模型配置已变化；请重新生成检查预览。"})
         with conn:
-            return citation_support.run_report(
+            reviewed = citation_support.run_report(
                 conn, project_id, request_id=request_id,
                 content=check.content, target_path=check.target_path,
                 semantic_response=semantic_response, semantic_model=semantic_model,
                 allowed_source_ids=preview["source_scope"], analysis_identity=analysis_identity,
                 semantic_error=semantic_error,
             )
+            agent_module_tasks.link_output(conn, analysis_identity.get("agent_run_id"), reviewed.get("run_id"))
+            return reviewed
     except ProjectServiceError as exc:
         raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
     finally:
@@ -3975,7 +3990,7 @@ def get_oa_import(project_id: str, import_id: str) -> dict[str, Any]:
 
 @app.post("/api/projects/{project_id}/imports/{import_id}/confirm")
 def confirm_oa_import(project_id: str, import_id: str, payload: ImportConfirmIn) -> dict[str, Any]:
-    require_project_writable(project_id);conn=db();cleanup_path=''
+    require_project_writable(project_id);conn=db()
     try:
         with conn:
             conn.execute('BEGIN IMMEDIATE')
@@ -3985,8 +4000,8 @@ def confirm_oa_import(project_id: str, import_id: str, payload: ImportConfirmIn)
             row=conn.execute('SELECT * FROM oa_imports WHERE id=? AND project_id=?',(import_id,project_id)).fetchone()
             if not row:raise HTTPException(404,'导入记录不存在')
             if row['status']=='imported':
-                evidence=conn.execute('SELECT id FROM external_evidence WHERE import_id=? AND project_id=? ORDER BY confirmed_at DESC LIMIT 1',(import_id,project_id)).fetchone()
-                result={'ok':True,'status':'imported','idempotent_replay':True,'evidence_id':evidence['id'] if evidence else None}
+                receipt = corpus_lifecycle.import_evidence_receipt(conn, project_id, import_id)
+                result = {'ok': True, 'status': 'imported', 'idempotent_replay': True, **receipt}
             else:
                 if row['status']!='preview_ready':raise HTTPException(409,'只有预览完成的 OA 论文才能确认入库')
                 preview=json.loads(row['preview_json'] or '{}')
@@ -4003,24 +4018,24 @@ def confirm_oa_import(project_id: str, import_id: str, payload: ImportConfirmIn)
                         or preview.get('extraction_quality') == 'partial'
                         or preview.get('content_kind') != 'pdf'):
                     parser_version += '-partial'
-                evidence_id=uuid.uuid4().hex[:16]
-                content='\n\n'.join(str(item.get('text','')) for item in fragments if isinstance(item,dict)).strip() or str(preview.get('abstract') or preview.get('text_preview') or '').strip()
                 if payload.keep_attachment:
                     try:
                         expected=_oa_cleanup_path(project_id,import_id,row['attempt_id'])
                         if not row['file_path'] or Path(row['file_path']).resolve()!=expected or not expected.is_file():raise ValueError('attachment missing')
                     except (OSError,ValueError):
                         raise HTTPException(409,detail={'code':'attachment_unavailable','message':'附件文件不可用；可重新获取，或选择不保留附件后确认。'})
-                attachment_path=row['file_path'] if payload.keep_attachment else '';stamp=now()
-                conn.execute('INSERT INTO external_evidence(id,project_id,import_id,source_url,content,fragments_json,attachment_path,confirmed_at,source_version) VALUES(?,?,?,?,?,?,?,?,?)',(evidence_id,project_id,import_id,row['oa_url'] or row['source_url'],content,json.dumps(fragments,ensure_ascii=False),attachment_path,stamp,parser_version))
-                corpus_id=uuid.uuid4().hex[:12]
-                conn.execute('INSERT INTO corpus(id,project_id,title,content,source,source_project_id,source_resource_id) VALUES(?,?,?,?,?,?,?)',(corpus_id,project_id,row['title'] or 'OA 外部论文',content,row['source_url'] or row['oa_url'],'',evidence_id))
-                corpus_lifecycle.ensure_source_version(conn,corpus_id,content,row['source_url'] or row['oa_url'],'oa_import')
-                corpus_lifecycle.rebuild_index(conn,project_id,corpus_id)
-                conn.execute("UPDATE oa_imports SET status='imported',updated_at=? WHERE id=? AND project_id=?",(stamp,import_id,project_id))
+                receipt = corpus_lifecycle.commit_import_evidence(
+                    conn, project_id, import_id, title=row['title'] or 'OA 外部论文',
+                    source=row['source_url'] or row['oa_url'], source_url=row['oa_url'] or row['source_url'],
+                    fragments=fragments, fallback_text=str(preview.get('abstract') or preview.get('text_preview') or ''),
+                    attachment_path=row['file_path'] if payload.keep_attachment else '', parser_version=parser_version,
+                )
+                conn.execute("UPDATE oa_imports SET status='imported',updated_at=? WHERE id=? AND project_id=?",(now(),import_id,project_id))
                 if not payload.keep_attachment and row['file_path']:
                     _oa_queue_cleanup(conn,project_id,import_id,row['attempt_id'])
-                result={'ok':True,'status':'imported','evidence_id':evidence_id,'corpus_id':corpus_id}
+                result = {'ok': True, 'status': 'imported', **receipt}
+    except ProjectServiceError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
     finally:conn.close()
     result['cleanup_pending']=_oa_cleanup_after_commit(project_id,import_id)
     return result
@@ -4048,20 +4063,13 @@ def read_imported_pdf(project_id: str, import_id: str) -> FileResponse:
 
 @app.post("/api/projects/{project_id}/imports/{import_id}/cancel")
 def cancel_oa_import(project_id: str, import_id: str) -> dict[str, Any]:
-    project_or_404(project_id);conn=db();cleanup_path=''
+    project_or_404(project_id);conn=db()
     try:
         with conn:
             conn.execute('BEGIN IMMEDIATE')
             row=conn.execute('SELECT * FROM oa_imports WHERE id=? AND project_id=?',(import_id,project_id)).fetchone()
             if not row:raise HTTPException(404,'导入记录不存在')
-            evidence_ids=[e['id'] for e in conn.execute('SELECT id FROM external_evidence WHERE import_id=? AND project_id=?',(import_id,project_id))]
-            if evidence_ids:
-                placeholders=','.join('?' for _ in evidence_ids)
-                corpus_ids=[c['id'] for c in conn.execute(f'SELECT id FROM corpus WHERE project_id=? AND source_resource_id IN ({placeholders})',(project_id,*evidence_ids))]
-                if corpus_ids:
-                    corpus_placeholders=','.join('?' for _ in corpus_ids)
-                    conn.execute(f"UPDATE corpus_source_versions SET permission_state='revoked',status='superseded' WHERE corpus_id IN ({corpus_placeholders})",corpus_ids)
-                    conn.execute(f'DELETE FROM corpus_index_chunks WHERE corpus_id IN ({corpus_placeholders})',corpus_ids)
+            corpus_lifecycle.revoke_import_sources(conn, project_id, import_id)
             conn.execute("UPDATE oa_imports SET status='cancelled',updated_at=? WHERE id=? AND project_id=?",(now(),import_id,project_id))
             if row['file_path'] or row['status']=='fetching':
                 _oa_queue_cleanup(conn,project_id,import_id,row['attempt_id'],owner_pid=row['owner_pid'],owner_token=row['owner_token'],wait_for_owner=row['status']=='fetching')
@@ -4228,13 +4236,14 @@ def process_ai_job(project_id: str, job_id: str, temporary_key: str | None = Non
         return
     usage_audit: dict[str, Any] = {}
     started=time.perf_counter()
+    owns_result = True
     try:
         input_data = json.loads(row["input_json"] or "{}")
         scope = json.loads(row["scope_json"] or "{}")
         targets = scope.get("targets", [])
         if not targets:
             raise ProjectServiceError(422, "invalid_scope", "AI 任务没有可生成的目标。")
-        context = conn.execute("SELECT context_text,source_manifest_json FROM context_snapshots WHERE id=?", (row["context_snapshot_id"],)).fetchone()
+        context = conn.execute("SELECT context_text,source_manifest_json,context_version FROM context_snapshots WHERE id=?", (row["context_snapshot_id"],)).fetchone()
         from paperpilot.services.context import style_context_current
         if context and not style_context_current(conn, project_id, json.loads(context['source_manifest_json'])):
             raise ProjectServiceError(409, "style_profile_revoked", "学习来源已过期、撤权或更新，请重新预览后生成。")
@@ -4258,7 +4267,6 @@ def process_ai_job(project_id: str, job_id: str, temporary_key: str | None = Non
         if not admission:
             raise ProjectServiceError(409,'provider_snapshot_missing','旧请求没有固定提供方版本，请重新预览并创建新请求。')
         provider_runtime.verify_request(conn,admission)
-        runtime=provider_config.resolve_credentials(conn,admission['profile_id'],admission['config_revision'],temporary_key=temporary_key)
         conn.close()
         first = targets[0]
         first_key = first["path"] if first["kind"] == "file" else "__outline__"
@@ -4286,9 +4294,7 @@ def process_ai_job(project_id: str, job_id: str, temporary_key: str | None = Non
             live_job = conn.execute("SELECT status,cancel_requested FROM ai_jobs WHERE id=?", (job_id,)).fetchone()
             if live_job['status'] != 'running' or live_job['cancel_requested'] or (context and not style_context_current(conn, project_id, json.loads(context['source_manifest_json']))):
                 raise ProjectServiceError(409, "style_profile_revoked", "任务上下文已失效，请重新预览后生成。")
-            if runtime:
-                provider_runtime.verify_request(conn,admission)
-                provider_config.resolve_credentials(conn,runtime.profile_id,runtime.config_revision,temporary_key=temporary_key)
+            provider_runtime.verify_request(conn,admission)
             if context and not context_snapshot_current(conn,project_id,json.loads(context['source_manifest_json']),base_versions=base_versions,workflow_version=row['workflow_version']):
                 raise ProjectServiceError(409,'context_permission_stale','发送前资料授权或内容已变化，请重新预览。')
             current_scope = json.loads(conn.execute("SELECT scope_json FROM ai_jobs WHERE id=?", (job_id,)).fetchone()["scope_json"] or "{}")
@@ -4301,14 +4307,19 @@ def process_ai_job(project_id: str, job_id: str, temporary_key: str | None = Non
                 from paperpilot.services import continuation_budget
                 continuation_budget.reserve(conn, project_id, job_id, current_scope, estimated_input_tokens+256, max_output_tokens)
             conn.execute("UPDATE ai_jobs SET scope_json=?,updated_at=? WHERE id=? AND status='running'", (json.dumps(current_scope, ensure_ascii=False), now(), job_id))
+        from paperpilot.services.ai_jobs import writing_task
+        sources = json.loads(context['source_manifest_json']) if context else []
+        manifest = next((s["manifest"] for s in sources if s.get("kind") == "agent_module_context"), None)
+        def job_current():
+            live = conn.execute("SELECT status,cancel_requested FROM ai_jobs WHERE id=? AND project_id=?", (job_id,project_id)).fetchone()
+            return bool(live and live["status"] == "running" and not live["cancel_requested"] and
+                        context_snapshot_current(conn, project_id, sources, base_versions=base_versions, workflow_version=row["workflow_version"]))
+        result = agent_module_tasks.text_turn(writing_task(row["action"]), conn, project_id, request_id, admission,
+            row["action"], safe_prompt, safe_content, safe_selection, safe_context, call=call_ai, audit_id=job_id,
+            scope={"job_id":job_id, "context_version":context["context_version"], "base_versions":base_versions},
+            guard=job_current, manifest=manifest, owner_input={}, max_tokens=max_output_tokens, max_job_tokens=max_job_tokens,
+            temporary_key=temporary_key)
         conn.close()
-        from paperpilot.services.credential_vault import scoped
-        with scoped(runtime):
-            result = call_ai(
-                row["action"], safe_prompt, safe_content, safe_selection, row["model"],
-                (runtime.base_url if runtime else project["ai_base_url"] if project else None), safe_context,
-                max_tokens=max_output_tokens,
-            )
         if not result.get("ok"):
             raise ProjectServiceError(502, result.get('error_code','provider_error'), result.get("error", "AI 服务暂时不可用。"))
         usage_audit = provider_runtime.safe_usage(result.get('usage'))
@@ -4345,14 +4356,19 @@ def process_ai_job(project_id: str, job_id: str, temporary_key: str | None = Non
             patched = base[:target["start"]] + replacement + base[target["end"]:]
             patches.append({"kind": target["kind"], "path": target["path"], "content": patched})
         conn = db()
-        with conn:
-            usage = {
-            **usage_audit,
-                "estimated_input_tokens": estimated_input_tokens,
-                "estimated_output_tokens": estimated_output_tokens,
-                "cost_status": "unknown",
-            }
-            complete_job(conn, job_id, generated_content=generated, patches=patches, usage=usage)
+        try:
+            with conn:
+                usage = {
+                **usage_audit,
+                    "estimated_input_tokens": estimated_input_tokens,
+                    "estimated_output_tokens": estimated_output_tokens,
+                    "cost_status": "unknown",
+                }
+                completed = complete_job(conn, job_id, generated_content=generated, patches=patches, usage=usage)
+                if completed.get("candidate"):
+                    agent_module_tasks.link_output(conn, result["agent_run_id"], completed["candidate"]["id"])
+        except (sqlite3.Error, OSError) as exc:
+            raise ProjectServiceError(503, "output_store_interrupted", "已收到红枫回执，候选写入中断。") from exc
         conn.close()
 
     except Exception as exc:
@@ -4362,6 +4378,9 @@ def process_ai_job(project_id: str, job_id: str, temporary_key: str | None = Non
         except Exception:
             pass
         error_code = exc.code if isinstance(exc, ProjectServiceError) else "provider_error"
+        if error_code in {"run_busy", "lease_lost"}:
+            owns_result = False
+            return
         conn = db()
         with conn:
             current = conn.execute("SELECT status FROM ai_jobs WHERE id=? AND project_id=?", (job_id, project_id)).fetchone()
@@ -4390,7 +4409,7 @@ def process_ai_job(project_id: str, job_id: str, temporary_key: str | None = Non
         audit_conn=db()
         try:
             row=audit_conn.execute('SELECT status,error_code,usage_json FROM ai_jobs WHERE id=?',(job_id,)).fetchone()
-            if row:
+            if row and owns_result and row['status'] not in ('running', 'cancel_requested'):
                 with audit_conn:
                     provider_runtime.finish_audit(audit_conn,job_id,row['status'],row['error_code'],json.loads(row['usage_json']),(time.perf_counter()-started)*1000)
                     from paperpilot.services import continuation_budget
@@ -4448,7 +4467,7 @@ def get_ai_context(project_id: str) -> dict[str, Any]:
     conn = db()
     try:
         projection = workflow_projection(conn, project_id)
-        snapshot = build_ai_context_snapshot(bundle["project"], bundle, workflow=projection)
+        snapshot = build_ai_context_snapshot(bundle["project"], bundle, conn=conn, workflow=projection)
         estimated = estimate_tokens(snapshot["text"])
         return {
             "version": snapshot["version"], "sources": snapshot["sources"],
@@ -4501,11 +4520,12 @@ def preview_ai_context(project_id: str, payload: AIContextPreviewIn) -> dict[str
         target_content = next(iter(target_contents.values())) if len(target_contents) == 1 else json.dumps(target_contents, ensure_ascii=False)
         model = payload.model or (bundle.get('ai_binding') or {}).get('model_id') or bundle["project"].get("model") or os.getenv("PWA_AI_MODEL", "")
         snapshot = build_ai_context_snapshot(
-            bundle["project"], bundle,
+            bundle["project"], bundle, conn=conn,
             task={
                 "action": payload.action, "prompt": payload.prompt,
                 "content": target_content, "selection": payload.selection, "target": ",".join(target_labels),
                 "context_source_ids": payload.context_source_ids,
+                "outline_node_ids": payload.outline_node_ids if payload.action == "continue" else [],
             },
             workflow=projection,
             model=model,
@@ -4746,7 +4766,7 @@ def list_content_versions(project_id: str, target_kind: str, target_path: str = 
         raise HTTPException(422, "target_kind 必须是 file 或 outline")
     conn = db()
     result = [dict(row) for row in conn.execute(
-        "SELECT version,parent_version,restored_from_version,source,created_at FROM content_versions WHERE project_id=? AND target_kind=? AND target_path=? ORDER BY version DESC LIMIT 100",
+        "SELECT id,version,parent_version,restored_from_version,source,created_at FROM content_versions WHERE project_id=? AND target_kind=? AND target_path=? ORDER BY version DESC LIMIT 100",
         (project_id, target_kind, path),
     )]
     conn.close()
@@ -4814,17 +4834,19 @@ def create_ai_job(project_id: str, payload: AIJobIn, background_tasks: Backgroun
     if len(target_content) > max_input_chars:
         raise HTTPException(413, detail={"code": "input_too_large", "message": f"当前写作目标超过输入字符上限 {max_input_chars}；请缩小写作范围后重试。"})
     model = payload.model or (binding["ai_model_id"] if binding else "") or project["model"] or os.getenv("PWA_AI_MODEL", "")
-    context_snapshot = build_ai_context_snapshot(
-        bundle["project"], bundle,
-        task={
-            "action": payload.action, "prompt": payload.prompt,
-            "content": target_content, "selection": payload.selection,
-            "target": ",".join(item["path"] or "大纲" for item in targets),
-            "context_source_ids": payload.scope.get("context_source_ids", []),
-        },
-        workflow=projection,
-        model=model,
-    )
+    from contextlib import closing
+    with closing(db()) as snapshot_conn:
+        context_snapshot = build_ai_context_snapshot(
+            bundle["project"], bundle, conn=snapshot_conn,
+            task={
+                "action": payload.action, "prompt": payload.prompt,
+                "content": target_content, "selection": payload.selection,
+                "target": ",".join(item["path"] or "大纲" for item in targets),
+                "context_source_ids": payload.scope.get("context_source_ids", []),
+            },
+            workflow=projection,
+            model=model,
+        )
     if payload.context_version != context_snapshot["version"]:
         raise HTTPException(409, detail={"code": "context_conflict", "message": "论文上下文已变化；请重新查看来源并生成候选。"})
     max_context = _positive_env_int("PWA_AI_MAX_CONTEXT_CHARS", 100000)
@@ -4929,12 +4951,18 @@ def create_continuation(project_id: str, payload: ContinuationIn, background_tas
         if start < 0 or end < start or end > len(content):
             raise HTTPException(422, detail={"code": "invalid_range", "message": "续写范围超出当前内容。"})
         model = payload.model or (bundle.get('ai_binding') or {}).get('model_id') or project["model"] or os.getenv("PWA_AI_MODEL", "")
+        batch = payload.model_dump(exclude={"temporary_key", "scope_outline_context"})
+        prompt = continuation.request_prompt(batch)
+        chapter_ids = []
+        if payload.scope_outline_context:
+            requested_ids = [goal.outline_node_id for goal in payload.subgoals] or [payload.outline_node_id]
+            chapter_ids = list(dict.fromkeys(requested_ids))
         snapshot = build_ai_context_snapshot(
-            bundle["project"], bundle,
+            bundle["project"], bundle, conn=conn,
             task={
-                "action": "continue", "prompt": continuation.request_prompt(payload.model_dump(exclude={'temporary_key'})),
+                "action": "continue", "prompt": prompt,
                 "content": content, "selection": content[start:end], "target": path or "大纲",
-                "context_source_ids": [],
+                "context_source_ids": [], "outline_node_ids": chapter_ids,
             },
             workflow=projection, model=model,
         )
@@ -4942,12 +4970,12 @@ def create_continuation(project_id: str, payload: ContinuationIn, background_tas
             raise HTTPException(409, detail={"code": "context_conflict", "message": "论文上下文已变化，请重新预览后开始续写。"})
         max_output = _positive_env_int("PWA_AI_MAX_OUTPUT_TOKENS", 4000)
         hard_limit = payload.hard_budget_tokens or _positive_env_int("PWA_AI_MAX_JOB_TOKENS", 16000)
-        snapshot['estimated_input_tokens']=estimate_tokens(snapshot['text']+continuation.request_prompt(payload.model_dump(exclude={'temporary_key'}))+content+content[start:end])+256
+        snapshot['estimated_input_tokens'] = estimate_tokens(snapshot['text'] + prompt + content + content[start:end]) + 256
         with conn:
             # Serialize the outline check and batch creation against outline writes.
             conn.execute("BEGIN IMMEDIATE")
             result = continuation.create_batch(
-                conn, project_id, payload.model_dump(exclude={'temporary_key'}), bundle=bundle, model=model,
+                conn, project_id, batch, bundle=bundle, model=model,
                 context_snapshot=snapshot, max_output_tokens=max_output, max_job_tokens=hard_limit,
                 max_active_jobs=max(payload.segment_count, _positive_env_int("PWA_AI_MAX_ACTIVE_JOBS_PER_PROJECT", 3)),
                 schedule_job=lambda pid, jid: schedule_ai_worker(background_tasks,pid,jid,payload.temporary_key),
@@ -5092,7 +5120,7 @@ def create_modification(project_id: str, payload: ModificationIn, background_tas
             raise HTTPException(422, detail={"code": "invalid_range", "message": "指定修改范围超出当前内容。"})
         model = payload.model or (bundle.get('ai_binding') or {}).get('model_id') or project["model"] or os.getenv("PWA_AI_MODEL", "")
         snapshot = build_ai_context_snapshot(
-            bundle["project"], bundle,
+            bundle["project"], bundle, conn=conn,
             task={"action": payload.action, "prompt": payload.instruction, "content": content, "selection": content[payload.start_offset:payload.end_offset], "target": path or "大纲", "context_source_ids": []},
             workflow=projection, model=model,
         )
@@ -5338,19 +5366,27 @@ def decide_candidate(project_id: str, candidate_id: str, payload: CandidateDecis
             }
             decision_json = json.dumps(decision, ensure_ascii=False, sort_keys=True)
             if candidate.get("decision_request_id"):
-                if candidate["decision_request_id"] != payload.request_id or candidate.get("decision_json") != decision_json:
+                saved_decision = json.loads(candidate["decision_json"] or "{}")
+                versions = saved_decision.pop("content_versions", None)
+                if candidate["decision_request_id"] != payload.request_id or saved_decision != decision:
                     raise ProjectServiceError(409, "candidate_already_decided", "候选已由另一决策处理；请刷新当前状态。")
-                versions = {}
-                selected = set(decision["selected_paths"] or [])
-                for patch in candidate["patches"]:
-                    key = "__outline__" if patch["kind"] == "outline" else patch["path"]
-                    if payload.decision != "partial_apply" or key in selected:
-                        versions[key] = current_version(conn, project_id, patch["kind"], patch["path"])
+                if versions is None:
+                    versions = {}
+                    selected = set(decision["selected_paths"] or [])
+                    for patch in candidate["patches"]:
+                        key = "__outline__" if patch["kind"] == "outline" else patch["path"]
+                        if payload.decision != "partial_apply" or key in selected:
+                            versions[key] = current_version(conn, project_id, patch["kind"], patch["path"])
                 return {
                     "ok": True, "decision": payload.decision, "content_versions": versions,
                     "workflow": workflow_projection(conn, project_id), "idempotent_replay": True,
                 }
             if payload.decision != "reject" and candidate.get("stale"):
+                if candidate["source_conflicts"]:
+                    raise HTTPException(409, detail={
+                        "code": "candidate_context_stale", "message": candidate["source_conflicts"][0]["message"],
+                        "source_conflicts": candidate["source_conflicts"],
+                    })
                 raise ProjectServiceError(409, "candidate_context_stale", "正文或关键上下文来源已变化；候选不能直接应用，请重新生成或先查看新旧差异。")
             mode = active_mode(conn, project_id)
             projection = workflow_projection(conn, project_id)
@@ -5406,9 +5442,10 @@ def decide_candidate(project_id: str, candidate_id: str, payload: CandidateDecis
                 raise HTTPException(409, detail={"code": "candidate_validation_warning", "message": "候选包含引用警告；请明确覆盖后再应用。", "validation": validation})
             new_versions = apply_bundle(conn, project_id, patches, expected)
             new_status = "partially_applied" if payload.decision == "partial_apply" else "applied"
+            stored_decision = json.dumps({**decision, "content_versions": new_versions}, ensure_ascii=False, sort_keys=True)
             conn.execute(
                 "UPDATE draft_candidates SET status=?,decision_request_id=?,decision_json=?,decided_at=? WHERE id=?",
-                (new_status, payload.request_id, decision_json, now(), candidate_id),
+                (new_status, payload.request_id, stored_decision, now(), candidate_id),
             )
             for sibling in conn.execute(
                 "SELECT id,base_file_versions_json FROM draft_candidates WHERE project_id=? AND id<>? AND status='candidate_ready'",
@@ -5438,48 +5475,16 @@ def decide_candidate(project_id: str, candidate_id: str, payload: CandidateDecis
 
 @app.post("/api/projects/{project_id}/copy-resource")
 def copy_resource(project_id: str, payload: CopyIn) -> dict[str, Any]:
-    require_project_writable(project_id); source = project_or_404(payload.source_project_id); conn = db()
-    table = {"term":"terms", "corpus":"corpus", "ref":"refs"}.get(payload.resource_type)
-    if not table:
+    from paperpilot.services import project_resources
+    conn = db()
+    try:
+        with conn:
+            require_live_project_write(conn, project_id)
+            return project_resources.copy_published(conn, project_id, payload.model_dump())
+    except ProjectServiceError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
+    finally:
         conn.close()
-        raise HTTPException(400, "资源类型必须是 term、corpus 或 ref")
-    if source["lifecycle_state"] != "published":
-        conn.close()
-        raise HTTPException(409, detail={"code": "source_not_published", "message": "只能从已发布论文复制资源。"})
-    row = conn.execute(f"SELECT * FROM {table} WHERE id=? AND project_id=?", (payload.resource_id, payload.source_project_id)).fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(404, "源资源不存在")
-    new_id = uuid.uuid4().hex[:12]
-    values = dict(row)
-    values.update({
-        "id": new_id,
-        "project_id": project_id,
-        "source_project_id": payload.source_project_id,
-        "source_resource_id": payload.resource_id,
-        "source_project_state": source["lifecycle_state"],
-        "source_project_revision": int(source["project_revision"]),
-        "source_project_archived": int(source["archived"]),
-    })
-    cols = list(values)
-    conn.execute(
-        f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
-        [values[key] for key in cols],
-    )
-    touch_project(conn, project_id)
-    conn.commit()
-    conn.close()
-    return {
-        "ok": True,
-        "id": new_id,
-        "resource_type": payload.resource_type,
-        "source": {
-            "project_id": payload.source_project_id,
-            "lifecycle_state": source["lifecycle_state"],
-            "project_revision": int(source["project_revision"]),
-            "archived": bool(source["archived"]),
-        },
-    }
 
 
 from paperpilot.api.visual import create_router as create_visual_router
@@ -5531,6 +5536,8 @@ import sys as _sys
 _business_adapters, _business_search, _business_search_cards = configure_agent_business(_sys.modules[__name__])
 from paperpilot.services.structure_integration import install as install_structure_integration
 install_structure_integration(_business_adapters)
+from paperpilot.services import result_conversations
+result_conversations.install_review(_business_adapters)
 app.include_router(create_agent_actions_router(db, project_or_404, _business_adapters, _business_search, _business_search_cards))
 
 from paperpilot.api.structure import create_router as create_structure_router
@@ -5543,6 +5550,121 @@ from paperpilot.services import agent_tools as _agent_tools
 scholar_workspace.configure(lambda: PROJECTS_DIR)
 _agent_tools.register_provider(scholar_workspace)
 _agent_tools.register_provider(_innovation_points)
+
+from paperpilot.services import agent_actions, agent_module_context, agent_module_tasks, agent_task_profiles, outline, logic_graph, terminology
+for _module in (outline, logic_graph, _innovation_points, terminology, style_learning):
+    agent_module_context.register(_module.AGENT_INPUT)
+from paperpilot.services import agent_policies, structure_tools
+for _module in (structure_tools, scholar_workspace, result_conversations):
+    agent_policies.register(_module.AGENT_POLICY)
+agent_task_profiles.register(_innovation_points.AGENT_TASK)
+from paperpilot.services import (workflow as _workflow, results as _results, visual_assets as _assets,
+    visual_evidence as _evidence, project_lifecycle as _lifecycle, content_versions as _versions,
+    human_revision as _revision, reference_library as _references, domain_workspace as _domain,
+    visual_jobs as _visual_jobs, citation_review)
+_workflow.register_agent_action(_business_adapters)
+_domain.register_agent_action(_business_adapters)
+build_snapshots.register_agent_action(_business_adapters, lambda:PROJECTS_DIR, _queue_compile, lambda:_wake_pending_builds())
+for _key,_label,_reader,_keywords in (
+    ("resources","资源待办及状态",_workflow.agent_work_items,("资源待办","工作项","资源缺口")),
+    ("references","当前论文引用的文献版本与题录",_references.agent_bibliography,("参考文献库","参考文献列表")),
+    ("domain","已绑定领域中可复用的资源目录",_domain.agent_resources,("领域资料","复用资源")),
+    ("results","结果数据集及当前版本",_results.agent_versions,("结果版本","结果数据集")),
+    ("images","当前图像资产的版本与校验值",_assets.agent_inventory,("图像库","图像版本")),
+    ("draw","有效绘图任务和待审候选的版本",_visual_jobs.agent_runs,("绘图候选","绘图记录")),
+    ("compare","逐项文献核验的有效结论",citation_review.agent_reviews,("文献支撑对照","逐项引用报告")),
+    ("vision","最近十二份视觉报告中的有效报告及作者意见",_evidence.agent_reports,("视觉报告","视觉核验")),
+    ("citation","最近十份有效期内引用报告的当前诊断",citation_support.agent_diagnostics,("引用诊断","引用检查")),
+    ("compile","最近八次构建及其快照诊断",build_snapshots.agent_builds,("编译","构建诊断")),
+    ("pdf","最近八次构建中的 PDF 版本与校验值",build_snapshots.agent_pdf,("PDF 版本","PDF 阅读")),
+    ("release","当前版本的发布检查记录",_lifecycle.agent_release,("发布条件","发布检查","发布准备")),
+    ("revision","当前人工修订模式与版本",_revision.agent_modes,("人工修订模式",)),
+    ("revisions","最近二十条修订记录",_revision.agent_events,("修订记录",)),
+    ("recovery","最近二十份修订恢复副本的位置与版本",_revision.agent_recovery,("恢复副本",)),
+    ("versions","目标文件最近二十个内容版本",_versions.agent_history,("内容版本","版本历史")),
+):
+    agent_module_context.register_view(_key,_label,_reader,keywords=_keywords,
+        task_purposes=("paper","structure","result-library") if _key=="results" else ("paper","structure"))
+agent_module_context.register_view(
+    "corpus", "本论文已授权的语料版本目录", corpus_lifecycle.agent_source_inventory,
+    keywords=("语料库", "语料版本"), validate_usage=corpus_lifecycle.validate_agent_references,
+)
+agent_module_context.register_view(
+    "import", "已确认并获准使用的导入来源", corpus_lifecycle.agent_import_inventory,
+    keywords=("外部论文导入", "导入来源"), validate_usage=corpus_lifecycle.validate_agent_references,
+)
+agent_module_context.register_view("paper","论文当前生效的写作与格式设置",settings.agent_preferences,always=True,kind="constraint")
+agent_module_context.register_view("progress","作者已确认的连续阶段目标",_workflow.agent_plan,always=True,kind="constraint")
+agent_actions.register_source("corpus", corpus_lifecycle.validate_agent_reference)
+agent_actions.register_source("term", terminology.validate_agent_reference)
+agent_actions.register_source("workflow_stage", _workflow.validate_agent_stage)
+agent_actions.register_source("ref", _references.validate_agent_reference)
+from paperpilot.services import agent_attachments
+agent_actions.register_source("attachment", agent_attachments.validate_reference)
+from paperpilot.services import innovation_sources
+agent_actions.register_source("innovation_material", innovation_sources.validate_material_read)
+agent_actions.register_source("innovation_directory", innovation_sources.validate_directory_read)
+agent_actions.register_source("outline", _agent_tools.validate_graph_source(outline.read_outline))
+agent_actions.register_source("logic", _agent_tools.validate_graph_source(logic_graph.read_graph))
+for _key,_reader in (("images",_assets.agent_target),("results",_results.agent_target),("pdf",build_snapshots.agent_pdf_target),
+                     ("versions",_versions.agent_version),("recovery",_revision.agent_copy)):
+    agent_module_context.register_target(_key,_reader)
+from paperpilot.services.workspace_catalog import install_entry_profiles
+install_entry_profiles()
+
+from paperpilot.services import structure_workspaces
+from paperpilot.services.workspace_catalog import register_artifact_links
+_outline_page = "/outline?project={project}#outline/nodes"
+_logic_page = "/?project={project}#chat/knowledge/graph"
+register_artifact_links(("outline",), _outline_page, "/api/projects/{project}/outline/structured?version={version}")
+register_artifact_links(("outline_candidate", "structure_workspace"), _outline_page)
+register_artifact_links(("structure_draft",), _outline_page, structure_workspaces.draft_resource_url)
+register_artifact_links(("logic",), _logic_page, "/api/projects/{project}/logic/graph?version={version}")
+register_artifact_links(("logic_candidate",), _logic_page)
+register_artifact_links(("planning", "planning_candidate"), "/?project={project}#chat/planning/startup")
+register_artifact_links(("writing_candidate",), "/?project={project}#chat/history/ai", "/api/projects/{project}/candidates/{id}")
+register_artifact_links(("result_card",), "/?project={project}#chat/visual/result-detail/card/{version}/{id}")
+
+from paperpilot.services import outline_suggestions, research_design
+agent_module_tasks.register_recovery("outline", lambda conn,pid,task,data:outline_suggestions.generate(conn,pid,data,call_ai))
+agent_module_tasks.register_recovery("research", lambda conn,pid,task,data:research_design.generate(conn,pid,data,call_ai))
+agent_module_tasks.register_recovery("terms", lambda conn,pid,task,data:terminology.classify(conn,pid,data,call_ai))
+agent_module_tasks.register_recovery("logic", lambda conn,pid,task,data:create_logic_suggestion(pid,LogicSuggestionIn(**data)))
+agent_module_tasks.register_recovery("citation", lambda conn,pid,task,data:citation_check(pid,CitationCheckIn(**{**data,"request_id":task["request_id"]})))
+
+
+from paperpilot.services import manuscript_import as _manuscript_import
+agent_module_tasks.register_recovery("compare", citation_review.recover_item)
+agent_module_tasks.register_recovery("draw", _visual_jobs.recover_candidate)
+agent_module_tasks.register_recovery("vision", lambda conn,pid,task,data:_evidence.recover_report(conn,PROJECTS_DIR,pid,task,data))
+agent_module_tasks.register_recovery("manuscript-import", _manuscript_import.recover_chunk,
+                                     check_scope=_manuscript_import.check_run_scope)
+
+
+def _recover_written_candidate(conn, pid, task, data):
+    from paperpilot.services.tex_runtime import current_owner, owner_state
+    job_id = task["scope"]["job_id"]
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        job = conn.execute("SELECT * FROM ai_jobs WHERE id=? AND project_id=?",(job_id,pid)).fetchone()
+        if not job or job["cancel_requested"] or job["status"]=="cancelled":
+            raise ProjectServiceError(409,"job_cancelled","原写作任务已取消或已移除。")
+        if job["candidate_id"]:
+            agent_module_tasks.link_output(conn, writing_task(job["action"]).run_id(pid,task["request_id"]),job["candidate_id"])
+            return
+        if job["status"]=="running" and owner_state(dict(job))!="dead":
+            raise ProjectServiceError(409,"run_busy","原写作进程仍可能接收结果。")
+        if job["status"]!="running" and job["error_code"] not in {"interrupted","output_store_interrupted"}:
+            raise ProjectServiceError(409,"job_not_resumable","原任务已结束，请查看模块回执。")
+        owner = current_owner()
+        conn.execute("UPDATE ai_jobs SET status='running',error_code='',owner_pid=?,owner_token=?,updated_at=? WHERE id=?",
+                     (owner["owner_pid"],owner["owner_token"],now(),job_id))
+    process_ai_job(pid,job_id)
+
+
+from paperpilot.services.ai_jobs import writing_task
+for _writing_module in ("manuscript","companion","follow","continue","modify"):
+    agent_module_tasks.register_recovery(_writing_module,_recover_written_candidate)
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 

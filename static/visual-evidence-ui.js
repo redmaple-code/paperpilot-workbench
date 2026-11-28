@@ -12,6 +12,24 @@
   const message=e=>{try{return JSON.parse(e.message).detail?.message||e.message;}catch{return e.message;}};
   async function post(path,payload={},pid=projectId){return pp.api(base(pid)+path,{method:"POST",body:JSON.stringify(payload)});}
   async function perform(action){if(busy)return;busy=true;for(const id of ['runVisualEvidence','saveVisualReview','previewVisualCapacity','repairVisualCapacity'])$('#'+id).disabled=true;try{await action();}catch(e){status(message(e),true);}finally{busy=false;for(const id of ['runVisualEvidence','previewVisualCapacity','repairVisualCapacity'])$('#'+id).disabled=false;$("#runVisualEvidence").disabled=!$("#evidenceAsset").value;$("#saveVisualReview").disabled=!!selected?.stale;}}
+  $('#reconcileVisionRun').onclick=()=>perform(async()=>{
+    const pid=projectId, id=$('#visionRecoveryId').value.trim() || selected?.run_id;
+    if(!id)throw new Error('请选择带有报告的核验记录，或填写任务编号。');
+    const current=await pp.api(base(pid)+'/visual-checks/'+encodeURIComponent(id));
+    if(pid!==projectId)return;
+    if(['queued','running'].includes(current.status) && !window.confirm('运行仍在排队或执行。已核对提供方记录，标记为结果待核对？'))return;
+    const result=await post('/visual-checks/'+encodeURIComponent(id)+'/reconcile',{},pid);
+    if(pid!==projectId)return;
+    if(result.recovery?.recovery==='known_output'){
+      if(!window.confirm(result.recovery.note))return;
+      await pp.api(`/api/projects/${pid}/agent/runs/${result.recovery.run_id}/resume`,{method:'POST',body:JSON.stringify({
+        request_id:uid(),preview_fingerprint:result.recovery.preview_fingerprint,consent_to_send:true,possible_cost_confirmed:true})});
+      if(pid!==projectId)return;
+      status('已按原回执恢复视觉报告。');
+    }else status(result.status+' · '+result.message);
+    await refresh();
+  });
+  document.addEventListener('paperpilot:project-changed',()=>$('#visionRecoveryId').value='');
   function render(report){
     selected=report;$("#visualStyleCandidate").textContent="";
     const stale=report.stale?`<p class="drawing-warning">此报告和人工决定已过期：${esc(report.stale_reasons.join("；"))}。历史记录保留，请对当前图像重新核验。</p>`:"";
@@ -48,7 +66,7 @@
     const provider=cloud?await pp.api(`/api/projects/${pid}/drawing/capabilities?purpose=vision`):null;
     if(pid!==projectId)return;
     const result=await post("/visual-checks",{...payload,cloud,capacity_preview_hash:cloud?capacityPreview.preview_hash:null,external_consent:cloud,unknown_price_confirmed:$("#evidenceUnknownPrice").checked,hard_limit:$("#evidenceBudget").value===""?null:Number($("#evidenceBudget").value),temporary_key:provider?(pp.takeTemporaryCredential?.(provider.profile_id)||''):''},pid);
-    if(pid!==projectId)return;pending=result.id;$("#evidenceCloud").checked=false;$("#evidenceUnknownPrice").checked=false;status("核验任务已提交；不会修改正文或自动批准知识。");
+    if(pid!==projectId)return;pending=result.id;$("#visionRecoveryId").value=result.id;$("#evidenceCloud").checked=false;$("#evidenceUnknownPrice").checked=false;status("核验任务已提交；不会修改正文或自动批准知识。");
   });
   $("#visualReviewForm").onsubmit=e=>{e.preventDefault();perform(async()=>{if(!selected)return;const pid=projectId;const result=await post(`/visual-reports/${selected.id}/reviews`,{request_id:uid(),report_version:selected.version,expected_review_count:selected.reviews.length,reviewer:$("#visualReviewer").value,decision:$("#visualReviewDecision").value,reason:$("#visualReviewReason").value,evidence_refs:$("#visualReviewRefs").value.split("\n").filter(Boolean)},pid);if(pid!==projectId)return;render(result);$("#visualReviewReason").value="";$("#visualReviewRefs").value="";status("人工决定已追加。自动发现项保持原记录。");});};
   $("#extractVisualStyle").onclick=()=>perform(async()=>{const pid=projectId;const candidate=await post(`/visual-reports/${selected.id}/style-candidates`,{},pid);if(pid!==projectId)return;if(candidate.status==="unavailable"){status(candidate.reason,true);return;}$("#visualStyleCandidate").innerHTML=`<p>参考区域主色候选：<strong>${esc(candidate.values.fill)}</strong>。此候选尚未生效。</p><button type="button" id="approveVisualColor">批准用于当前论文流程图</button>`;$("#approveVisualColor").onclick=()=>perform(async()=>{await post(`/drawing/style-rules/${candidate.rule_id}/approve`,{},pid);if(pid!==projectId)return;status("颜色规则已获批准。旧风格计划和报告需重新核验。");await refresh();});status("已生成带来源位置的颜色候选；需要显式批准才生效。");});

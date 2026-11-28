@@ -59,6 +59,11 @@ STAGE_FIELDS = {s["id"]: tuple(s["fields"]) for s in STAGES}
 MAX_CARDS = 4
 
 
+from paperpilot.services import agent_module_tasks
+
+MODULE_TASK = agent_module_tasks.ModuleTask("research", "研究阶段建议", "paper")
+
+
 def _extract_json_object(text):
     """Models often wrap JSON in fences or add prose. Recover the object itself."""
     raw = (text or "").strip()
@@ -198,9 +203,9 @@ def preview(conn, project_id, payload):
     policies.policy(stage_id)
     operators = _selected_operators(payload.get("operators")) if stage_id == "STAGE-01" else []
     snapshot, view, stage = _stage_payload(conn, project_id, stage_id)
-    from paperpilot.services import innovation_points
-    innovations = innovation_points.context(conn, project_id)
-    outbound = policies.manifest(project, stage, plan_from_snapshot(snapshot), payload.get("instruction", ""), innovations)
+    inputs = MODULE_TASK.inputs(conn, project_id, stage_id=stage_id, instruction=payload.get("instruction",""))
+    outbound = policies.manifest(project, stage, plan_from_snapshot(snapshot), payload.get("instruction", ""),
+                                 has_contributions=bool(inputs["references"].get("innovation_refs")))
     if stage_id in {"STAGE-02", "STAGE-03"}:
         from paperpilot.services.outline import read_outline
         from paperpilot.services.logic_graph import read_graph
@@ -209,11 +214,14 @@ def preview(conn, project_id, payload):
         outbound["现有结构（不是已核验证据）"] = {
             "outline_version": outline["version"], "outline_nodes": outline["nodes"],
             "logic_version": graph["version"], "logic_nodes": graph["nodes"], "logic_edges": graph["edges"]}
-    from paperpilot.services.agent_actions import sources_current
+    from paperpilot.services import corpus_lifecycle
     resource_refs = payload.get("resource_refs", [])
-    sources_current(conn, project_id, resource_refs)
-    outbound["明确选择的已授权语料（每项最多4000字节选）"] = [dict(conn.execute("SELECT c.id,c.title,s.version,length(s.content) AS total_characters,substr(s.content,1,4000) AS excerpt FROM corpus c JOIN corpus_source_versions s ON s.corpus_id=c.id WHERE c.project_id=? AND c.id=? AND s.version=?",
-                                                     (project_id, ref["id"], ref["version"])).fetchone()) for ref in resource_refs]
+    if any(ref.get("kind") != "corpus" for ref in resource_refs):
+        raise ProjectServiceError(422, "invalid_source", "研究方案的原文摘录需要选择已授权的语料。")
+    outbound["明确选择的已授权语料（每项最多4000字节选）"] = [
+        corpus_lifecycle.selected_excerpt(conn, project_id, ref, 4000) for ref in resource_refs]
+    if inputs["text"]:
+        outbound["module_inputs"] = inputs["text"]
     outbound_text, _ = redact_sensitive_text(json.dumps(outbound, ensure_ascii=False))
     outbound = json.loads(outbound_text)
     prompt = (_build_prompt(project, stage, operators, payload.get("instruction", ""))
@@ -230,18 +238,18 @@ def preview(conn, project_id, payload):
         "instruction": payload.get("instruction", ""),
         "provider": admission.get("provider"),
         "policy_version": policies.POLICY_VERSION,
-        "outbound": outbound,
+        "outbound": outbound, "module_context": inputs["manifest"],
     }
     fingerprint = hashlib.sha256(compact(identity).encode()).hexdigest()
     return {
         "preview_fingerprint": fingerprint,
         "base_workflow_version": snapshot["version"],
-        "innovation_refs": innovation_points.references(innovations),
+        "innovation_refs": inputs["references"].get("innovation_refs", []),
         "stage_id": stage_id,
         "operators": operators,
         "operator_definitions": operator_definitions(),
         "red_team_definitions": red_team_definitions(),
-        "outbound_preview": outbound,
+        "outbound_preview": {**outbound, **inputs["preview_fields"]}, "module_context": inputs["manifest"],
         "policy": policies.policy(stage_id),
         "generation_allowed": admission["generation_allowed"],
         "provider_error": admission.get("provider_error", ""),
@@ -314,9 +322,9 @@ def generate(conn, project_id, payload, call):
     if not current["generation_allowed"]:
         raise ProjectServiceError(409, "provider_unavailable", current["provider_error"])
 
-    result = provider_runtime.execute_call(
+    result = agent_module_tasks.text_turn(MODULE_TASK,
         conn, project_id, request_id, current["provider"], "research_design", current["_prompt"],
-        call=call, max_tokens=current["_max_tokens"], temporary_key=payload.get("temporary_key"),
+        manifest=current["module_context"], owner_input=payload, call=call, max_tokens=current["_max_tokens"], temporary_key=payload.get("temporary_key"),
         scope={"workflow_version": current["base_workflow_version"], "stage_id": current["stage_id"],
                "preview_fingerprint": current["preview_fingerprint"]},
         guard=lambda: preview(conn, project_id, payload)["preview_fingerprint"] == current["preview_fingerprint"],
@@ -363,12 +371,11 @@ def generate(conn, project_id, payload, call):
             (candidate_id, project_id, current["stage_id"], request_id,
              json.dumps(current["operators"], ensure_ascii=False), json.dumps(cards, ensure_ascii=False),
              json.dumps(notes, ensure_ascii=False),
-             json.dumps({"preview_fingerprint": current["preview_fingerprint"], "kind": "ai_research_design", "policy_version": policies.POLICY_VERSION}, ensure_ascii=False),
+             json.dumps({"preview_fingerprint": current["preview_fingerprint"], "kind": "ai_research_design", "agent_run_id":result["agent_run_id"], "policy_version": policies.POLICY_VERSION}, ensure_ascii=False),
              "candidate_ready", "{}", current["base_workflow_version"], now, now),
         )
-        from paperpilot.services import innovation_points
-        innovation_points.record_usage(conn, project_id, current["innovation_refs"], "planning_candidate",
-                                       candidate_id, current["base_workflow_version"], "论文规划与工作支撑候选")
+        agent_module_tasks.link_candidate(conn, project_id, result["agent_run_id"], "planning_candidate",
+                                         candidate_id, current["base_workflow_version"], "论文规划与工作支撑候选")
     row = conn.execute("SELECT * FROM research_design_candidates WHERE id=?", (candidate_id,)).fetchone()
     return _public(dict(row))
 
@@ -386,6 +393,7 @@ def _public(row):
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "nothing_written_yet": row["status"] != "applied",
+        "agent_run_id": json.loads(row["origin_json"] or "{}").get("agent_run_id"),
     }
 
 
@@ -399,6 +407,20 @@ def list_candidates(conn, project_id, stage_id=None):
             "SELECT * FROM research_design_candidates WHERE project_id=? ORDER BY created_at DESC LIMIT 30",
             (project_id,)).fetchall()
     return [_public(dict(row)) for row in rows]
+
+
+def stage_candidate_sources(conn, project_id, stage_id, *, include_text=False):
+    columns = "id,base_workflow_version"
+    if include_text:
+        columns += ",status,cards_json,applied_card_json"
+    for row in conn.execute(f"""SELECT {columns} FROM research_design_candidates
+            WHERE project_id=? AND stage_id=? ORDER BY created_at""", (project_id, stage_id)):
+        item = {"id": row["id"], "base_workflow_version": row["base_workflow_version"]}
+        if include_text:
+            # Earlier workspaces fingerprinted this exact historical rendition.
+            item.update(status=row["status"], text="创意候选（" + row["status"] + "）\n" + row["cards_json"]
+                        + "\n采用记录\n" + row["applied_card_json"])
+        yield item
 
 
 def compose_contribution(card, field_keys):
@@ -437,10 +459,9 @@ def apply_card(conn, project_id, payload):
                        (payload["candidate_id"], project_id)).fetchone()
     if row is None:
         raise ProjectServiceError(404, "research_design_candidate_missing", "候选不存在或不属于当前论文。")
-    from paperpilot.services import innovation_points
-    refs = innovation_points.usage_references(conn, project_id, "planning_candidate", row["id"])
-    if not innovation_points.references_current(conn, project_id, refs):
-        raise ProjectServiceError(409, "innovation_context_stale", "创新点已变化，请重新预览该规划候选。")
+    from paperpilot.services import agent_module_context
+    used = agent_module_context.candidate_usage(conn, project_id, "planning_candidate", row["id"],
+                                               json.loads(row["origin_json"] or "{}").get("agent_run_id"))
     cards = json.loads(row["cards_json"] or "[]")
     card = next((item for item in cards if item.get("id") == payload["card_id"]), None)
     if card is None:
@@ -494,6 +515,7 @@ def apply_card(conn, project_id, payload):
         "reason": "",
     })
     card["status"] = "applied"
+    agent_module_context.record_usage(conn, project_id, used, "planning", stage_id, result["workflow_version"], "已采纳的阶段草稿")
     conn.execute("UPDATE research_design_candidates SET status='applied',cards_json=?,applied_card_json=?,updated_at=? WHERE id=?",
                  (compact(cards), json.dumps({"card_id": card["id"], "field": target, "review_reason": payload.get("review_reason", "")}, ensure_ascii=False), stamp(), row["id"]))
     response = {"ok": True, "field": target, "card_id": card["id"], "workflow": result,

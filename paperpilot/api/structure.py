@@ -152,7 +152,7 @@ def create_router(database, project_read, project_write, call_ai, adapters):
     @router.post("/{workspace_id}/generation/preview")
     def preview_generation(project_id: str, workspace_id: str, payload: ConversationPreviewIn):
         with connection(project_id) as conn:
-            data = payload.model_dump() | {"structure_workspace_id": workspace_id, "stage_id": "STAGE-02"}
+            data = payload.model_dump() | {"structure_workspace_id": workspace_id, "stage_id": "STAGE-02", "structure_mode": payload.structure_mode or "draft"}
             return {k: v for k, v in agent_runtime.preview(conn, project_id, data).items() if not k.startswith("_")}
 
     @router.post("/{workspace_id}/generations")
@@ -160,7 +160,7 @@ def create_router(database, project_read, project_write, call_ai, adapters):
         # The runtime owns the turn transaction and commits before scheduling.
         with connection(project_id) as conn:
             project_write(project_id)
-            data = payload.model_dump() | {"structure_workspace_id": workspace_id, "stage_id": "STAGE-02"}
+            data = payload.model_dump() | {"structure_workspace_id": workspace_id, "stage_id": "STAGE-02", "structure_mode": payload.structure_mode or "draft"}
             result = agent_runtime.start(conn, project_id, data)
             if result["status"] == "queued":
                 tasks.add_task(agent_runtime.schedule, conn.execute("PRAGMA database_list").fetchone()["file"], result["id"], call_ai)
@@ -170,11 +170,9 @@ def create_router(database, project_read, project_write, call_ai, adapters):
     def generation(project_id: str, workspace_id: str, run_id: str):
         with connection(project_id) as conn:
             store.row(conn, project_id, workspace_id)
-            run = conn.execute("SELECT * FROM agent_runs WHERE id=? AND project_id=?", (run_id, project_id)).fetchone()
-            if run is None or json.loads(run["input_json"]).get("structure_workspace_id") != workspace_id:
-                graph.fail("运行不属于当前工作区。", "resource_not_found", 404)
+            run = agent_runtime.run_summary(conn, project_id, run_id, expected_input={"structure_workspace_id": workspace_id})
             drafts = conn.execute("SELECT id,revision,state FROM structure_drafts WHERE project_id=? AND workspace_id=? AND run_id=?", (project_id, workspace_id, run_id)).fetchall()
-            return {"run": agent_runtime._public_run(run), "drafts": [dict(r) for r in drafts]}
+            return {"run": run, "drafts": [dict(r) for r in drafts]}
 
     @router.post("/{workspace_id}/generations/{run_id}/cancel")
     def cancel(project_id: str, workspace_id: str, run_id: str):
@@ -184,25 +182,14 @@ def create_router(database, project_read, project_write, call_ai, adapters):
             return agent_runtime.cancel(conn, project_id, run_id)
 
     @router.get("/{workspace_id}/drafts/{draft_id}")
-    def draft(project_id: str, workspace_id: str, draft_id: str):
+    def draft(project_id: str, workspace_id: str, draft_id: str, version: int | None = None):
         with connection(project_id) as conn:
-            return store.read_draft(conn, project_id, workspace_id, draft_id)
+            return store.read_draft(conn, project_id, workspace_id, draft_id, version)
 
     @router.put("/{workspace_id}/drafts/{draft_id}")
     def save_draft(project_id: str, workspace_id: str, draft_id: str, payload: dict = Body(...)):
-        from paperpilot.services import innovation_points
         with connection(project_id, True) as conn:
-            digest, prior = store.replay(conn, project_id, workspace_id, "draft_edit", payload)
-            if prior is not None:
-                return prior
-            current = store.read_draft(conn, project_id, workspace_id, draft_id)
-            if current["version"] != payload.get("expected_draft_revision") or current["state"] not in {"partial", "ready"}:
-                graph.fail("草稿已变化。", "workspace_stale", 409)
-            value = graph.apply_commands(current["workspace"], [{"op": "replace_graph", "workspace": payload["workspace"]}])
-            conn.execute("UPDATE structure_drafts SET revision=revision+1,workspace_json=?,updated_at=? WHERE id=?", (graph.compact(value), store.now(), draft_id))
-            innovation_points.record_usage(conn, project_id, current.get("innovation_refs", []), "structure_draft",
-                                           draft_id, current["version"] + 1, "Traceify 大纲草稿")
-            return store.receipt(conn, project_id, workspace_id, "draft_edit", payload, digest, store.read_draft(conn, project_id, workspace_id, draft_id))
+            return store.edit_draft(conn, project_id, workspace_id, draft_id, payload)
 
     @router.post("/{workspace_id}/drafts/{draft_id}/accept")
     def accept_draft(project_id: str, workspace_id: str, draft_id: str, payload: dict = Body(...)):

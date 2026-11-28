@@ -92,6 +92,8 @@ def copy_domain_resource(conn: sqlite3.Connection, project_id: str, resource_id:
         conn.execute("INSERT INTO terms(id,project_id,term,definition,source_project_id,source_resource_id) VALUES(?,?,?,?,?,?)", (new_id,project_id,resource["title"],resource["content"],resource["source_project_id"],resource_id))
     elif table == "corpus":
         conn.execute("INSERT INTO corpus(id,project_id,title,content,source,source_project_id,source_resource_id) VALUES(?,?,?,?,?,?,?)", (new_id,project_id,resource["title"],resource["content"],"domain",resource["source_project_id"],resource_id))
+        from paperpilot.services import corpus_lifecycle
+        corpus_lifecycle.ensure_source_version(conn, new_id, resource["content"], "domain", "domain_copy", permission_state="unknown")
     else:
         conn.execute("INSERT INTO refs(id,project_id,cite_key,title,bibtex,source_project_id,source_resource_id) VALUES(?,?,?,?,?,?,?)", (new_id,project_id,"domain_"+new_id[:8],resource["title"],resource["content"],resource["source_project_id"],resource_id))
     conn.execute("UPDATE projects SET project_revision=project_revision+1,updated_at=? WHERE id=?", (stamp,project_id))
@@ -345,6 +347,13 @@ def decide_classification_review(conn: sqlite3.Connection, project_id: str, revi
         status = "rejected"
         result = {"status": status, "decision": decision}
     else:
+        project = conn.execute("SELECT domain_id FROM projects WHERE id=?",(project_id,)).fetchone()
+        if not project or project["domain_id"] != review["domain_id"]:
+            raise ProjectServiceError(409, "domain_scope_conflict", "论文绑定的领域已变化，请重新分类。")
+        if review["input_fingerprint"]:
+            from paperpilot.services import terminology
+            if terminology.preview(conn, project_id, review["term_id"])["preview_fingerprint"] != review["input_fingerprint"]:
+                raise ProjectServiceError(409, "classification_result_stale", "术语、领域或接收方已变化，请重新审阅。")
         version = _current_domain_version(conn, review["domain_id"])
         prior = conn.execute("SELECT * FROM domain_terms WHERE domain_id=? AND version=? AND lower(term)=lower(?) AND status='active'", (review["domain_id"], version, values["term"])).fetchone()
         replacing = bool(prior and (prior['definition'] != values['definition'] or prior['aliases'] != values['aliases']))
@@ -360,3 +369,25 @@ def decide_classification_review(conn: sqlite3.Connection, project_id: str, revi
     decision_json = json.dumps({"request_id": payload["request_id"], **result, "values": values}, ensure_ascii=False)
     conn.execute("UPDATE terminology_reviews SET status=?,decision_json=?,updated_at=? WHERE id=?", (status, decision_json, _now(), review_id))
     return dict(conn.execute("SELECT * FROM terminology_reviews WHERE id=?", (review_id,)).fetchone()) | {"idempotent_replay": False}
+
+
+def agent_resources(conn, scope):
+    binding = conn.execute("SELECT domain_id FROM projects WHERE id=?", (scope.project_id,)).fetchone()
+    return [{"id":r["id"],"version":r["version"],"type":r["resource_type"],"title":r["title"]}
+            for r in list_domain_resources(conn,binding[0])] if binding and binding[0] else []
+
+
+def register_agent_action(adapters):
+    from paperpilot.services import agent_actions, agent_domain_adapters
+    def preview(conn, pid, data, version, selection):
+        project = agent_actions.require_writable(conn, pid)
+        agent_domain_adapters.check_version(project["project_revision"], version)
+        item = conn.execute("""SELECT id,title,version,resource_type FROM domain_resources
+                               WHERE id=? AND domain_id=? AND status='active'""", (data.get("resource_id"),project["domain_id"])).fetchone()
+        if not item or item["version"] != data.get("resource_version"):
+            raise ProjectServiceError(409, "domain_resource_stale", "请重新选择本论文所属领域中的有效资源版本。")
+        return {**dict(item), "target_project_id":pid}
+    def apply(conn, pid, data, version, selection, request_id):
+        result = copy_domain_resource(conn, pid, data["resource_id"], version)
+        return {**result, "id":result["resource_id"], "version":result["project_revision"]}
+    agent_actions.register_operation(adapters, "domain_copy", title="复制当前领域资料", preview=preview, apply=apply)

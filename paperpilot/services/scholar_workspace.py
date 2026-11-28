@@ -138,13 +138,19 @@ def available_sources(conn, project_id, conversation_id, state=None):
                 AND lower(filename) NOT LIKE '%.csv' AND lower(filename) NOT LIKE '%.tsv'
                 ORDER BY created_at DESC LIMIT 10""", (project_id,conversation_id)):
                 identity='attachment:'+row['id']
-                output[identity]={'id':identity,'title':row['filename'],'kind':'uploaded_document','ref':identity,'version':row['sha256']}
-    for row in conn.execute("SELECT c.id,c.title,s.version FROM corpus c JOIN corpus_source_versions s ON s.corpus_id=c.id WHERE c.project_id=? AND s.permission_state='authorized' AND s.status='active' ORDER BY s.version DESC LIMIT 50", (project_id,)):
+                output[identity]={'id':identity,'title':row['filename'],'kind':'uploaded_document','ref':identity,'version':row['sha256'],
+                                  'source_ref':{'kind':'attachment','id':row['id'],'version':row['sha256'],'conversation_id':conversation_id}}
+    from paperpilot.services import corpus_lifecycle, reference_library
+    from paperpilot.services.agent_module_context import TaskScope
+    scope = TaskScope(project_id, 'STAGE-01', 'research', 'paper')
+    for row in corpus_lifecycle.agent_source_inventory(conn, scope)[:50]:
         identity = f"corpus:{row['id']}:v{row['version']}"
-        output[identity] = {'id': identity, 'title': row['title'], 'kind': 'authorized_corpus', 'ref': identity}
-    for row in conn.execute('SELECT id,title,cite_key FROM refs WHERE project_id=? LIMIT 50', (project_id,)):
+        output[identity] = {'id': identity, 'title': row['title'], 'kind': 'authorized_corpus', 'ref': identity,
+                            'source_ref':{'kind':'corpus','id':row['id'],'version':row['version']}}
+    for row in reference_library.agent_entries(conn, project_id)[:50]:
         identity = 'reference:' + row['id']
-        output[identity] = {'id': identity, 'title': row['title'], 'kind': 'reference_metadata', 'ref': row['cite_key']}
+        output[identity] = {'id': identity, 'title': row['title'], 'kind': 'reference_metadata', 'ref': row['cite_key'],
+                            'source_ref':{'kind':'ref','id':row['id'],'version':row['version'],'cite_key':row['cite_key']}}
     for item in (state or {}).get('knowledge', []):
         if item.get('search_id') and item.get('id'):
             identity = f"search:{item['search_id']}:{item['id']}"
@@ -218,8 +224,10 @@ def _validate_graph(graph, sources, previous):
 def agent_snapshot(conn, project_id, conversation_id, state=None):
     current = snapshot(project_id)
     sources = available_sources(conn, project_id, conversation_id, state)
-    unavailable = [source for source in current['graph'].get('sources', [])
-                   if source.get('kind') in {'authorized_corpus', 'reference_metadata'} and source['id'] not in sources]
+    external = [source for source in current['graph'].get('sources', [])
+                if source.get('kind') in {'authorized_corpus', 'reference_metadata', 'uploaded_document'}]
+    unavailable = [source for source in external if source['id'] not in sources or any(
+        source[key] != sources[source['id']].get(key) for key in ('title','ref','version','source_ref') if key in source)]
     if unavailable:
         current.update(graph={}, routes=[], contracts=[], omitted=['已有研究图包含撤权或不可用的来源，本轮需从当前授权材料重建。'])
     return current, sources
@@ -255,7 +263,8 @@ def handle(args, context):
     current, sources = agent_snapshot(conn, pid, context.get('conversation_id', ''), context.get('state'))
     action = args['action']
     if action == 'inspect':
-        return {'ok': True, **current, 'available_sources': list(sources.values())}
+        return {'ok': True, **current, 'available_sources': list(sources.values()),
+                'read_refs':[source['source_ref'] for source in sources.values() if 'source_ref' in source]}
     request_id = hashlib.sha256((context.get('run_id', '') + json.dumps(args, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
     if action == 'knowledge':
         graph = _validate_graph(args.get('graph'), sources, current['graph'])
@@ -282,7 +291,9 @@ def handle(args, context):
         result = _native(pid, 'research_gate.py', ['check', '--run', identity, '--state', path.relative_to(folder).as_posix()])
     else:
         raise ProjectServiceError(422, 'research_action_invalid', '请使用已登记的研究操作。')
-    return {'ok': True, 'native_result': result, **snapshot(pid), 'note': '候选研究状态已持久保存，规划确认与科学验证分别执行。'}
+    current, sources = agent_snapshot(conn, pid, context.get('conversation_id', ''), context.get('state'))
+    return {'ok': True, 'native_result': result, **current, 'read_refs':_graph_refs(current, sources),
+            'note': '候选研究状态已持久保存，规划确认与科学验证分别执行。'}
 
 
 def get_tools():
@@ -294,3 +305,36 @@ def get_tools():
          'contract': {'type': 'object'}, 'contract_id': {'type': 'string'}, 'contract_state': {'type': 'object'}},
          'required': ['action'], 'additionalProperties': False}, handle, side_effect=WRITE_CANDIDATE,
          timeout_ms=30000, max_calls_per_run=8, result_cap=48000, intents=('scholar',))]
+
+
+def _graph_refs(research, sources):
+    return [sources[item['id']]['source_ref'] for item in research['graph'].get('sources', [])
+            if 'source_ref' in sources.get(item['id'], {})]
+
+
+def prepare_policy(conn,pid,payload,material,plan,turn_text):
+    from paperpilot.services import agent_conversations as store
+    if payload["stage_id"] != "STAGE-01":
+        raise ProjectServiceError(422,"research_stage_invalid","领域研究模式在研究问题与创新阶段使用。")
+    research, sources = agent_snapshot(conn,pid,payload.get("conversation_id",""))
+    material['manifest'].setdefault('source_refs', []).extend(_graph_refs(research, sources))
+    if not research["skill"]["available"]:
+        raise ProjectServiceError(503,"scholar_unavailable",research["skill"]["reason"])
+    identity = research["skill"]["identity"]
+    material["text"] += "\n领域研究工作区（候选与待验证记录）\n"+store.compact(research)
+    material["manifest"].update(research_profile="scholar_apprentice",research_revision=research["revision"],scholar_identity=identity)
+    material["manifest"]["omitted"].extend(research.get("omitted",[]))
+    if len((turn_text+material["text"]+store.compact(material["history"])).encode())>32000:
+        raise ProjectServiceError(413,"research_context_overflow","研究图与会话超出本轮容量，请缩小范围。")
+    return {"state":{"research_profile":"scholar_apprentice"},"authority":{"research_profile":"scholar_apprentice","scholar_identity":identity},
+            "public":{"research_context":{"workspace":research,"stage_fields":plan["stages"][0]["fields"]}}}
+
+
+from paperpilot.services.agent_policies import Policy
+AGENT_POLICY = Policy("scholar","paper",lambda p:p.get("research_profile")=="scholar_apprentice",
+                      prepare_policy, ("scholar_research",), prompt=lambda s:POLICY,
+                      legacy=lambda s:s.get("research_profile")=="scholar_apprentice",
+                      delegate=lambda topic, state:topic=="research" and state["stage_id"]=="STAGE-01",
+                      state_keys=("research_profile",), draft_fields=True, legacy_tool_intent="scholar",
+                      paper_authority=lambda: {"research_profile": "paper_workspace",
+                                               "scholar_identity": public_skill().get("identity", "")})

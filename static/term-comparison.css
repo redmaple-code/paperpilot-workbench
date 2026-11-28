@@ -28,6 +28,8 @@
 .term-comparison-dialog blockquote { margin: 8px 0; padding: 6px 12px; border-left: 2px solid var(--line); white-space: pre-wrap; }
 .term-comparison-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px 12px; margin: 8px 0; }
 .term-comparison-fields label, .term-comparison-fields :is(input,select) { display: block; width: 100%; min-width: 0; }
+.term-comparison-fields label[hidden] { display: none; }
+.term-comparison-fields textarea { display: block; width: 100%; min-height: 5em; resize: vertical; }
 .term-comparison-dialog :is(input,select,button,summary):focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 @media (max-width: 550px) {
   .studio .term-comparison-dialog { padding: 10px 12px; }

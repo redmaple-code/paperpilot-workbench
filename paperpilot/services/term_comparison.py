@@ -15,6 +15,15 @@ from paperpilot.services.term_recognition import definition, key, names, recogni
 from paperpilot.services.project_errors import ProjectServiceError
 
 
+REVIEW_TABLE = '''CREATE TABLE IF NOT EXISTS term_candidate_reviews (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    candidate_id TEXT NOT NULL, input_hash TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('covered','exclude','pending')),
+    target_id TEXT, target_version INTEGER, reason TEXT NOT NULL, details TEXT NOT NULL,
+    PRIMARY KEY(project_id,candidate_id,input_hash)
+)'''
+
+
 def initialize_schema(conn):
     conn.executescript('''
         CREATE TABLE IF NOT EXISTS term_comparison_versions (
@@ -27,6 +36,7 @@ def initialize_schema(conn):
             result TEXT NOT NULL, PRIMARY KEY(scope, request_id)
         );
     ''')
+    conn.execute(REVIEW_TABLE)
 
 
 def _error(code, message, status=422):
@@ -219,6 +229,8 @@ def reference_terms(conn, project_id, reference_id, version=None, *, recognizer=
     items = recognizer(parts)
     limitation = {'excerpt':'此版本只有部分原文可检索。', 'unreadable':'此版本的原文在当前论文中不可读。'}.get(status,'')
     return origin | {'status':status,'limitation':limitation,'current_version':record['current_version'],'items':items,
+                     'attachment_id':attachment['id'] if attachment else None,
+                     'attachment_version':attachment['source_version'] if attachment else None,
                      'pdf_url':pdf_url,
                      'source_edition':attachment['source_edition'] if attachment else None,
                      'page_count':attachment['page_count'] if attachment else None,
@@ -252,7 +264,8 @@ def _historical_sources(conn, project_id, term_id, version):
     if version != 1:
         return []
     rows = conn.execute('''SELECT a.evidence,b.revision,b.id AS batch_id FROM manuscript_applied a JOIN manuscript_batches b ON b.id=a.batch_id
-        WHERE b.project_id=? AND a.module='terms' AND json_extract(a.result,'$.id')=?''', (project_id,term_id))
+        WHERE b.project_id=? AND a.module='terms' AND json_extract(a.result,'$.id')=?
+        AND COALESCE(json_extract(a.result,'$.version'),1)=1''', (project_id,term_id))
     return [source | {'kind':'manuscript','version':row['revision'],'definition':'',
                       'url':f"/api/manuscript-imports/{row['batch_id']}/sources/{source['source_id']}/original"}
             for row in rows for source in json.loads(row['evidence'])]
@@ -350,7 +363,63 @@ def _compare(conn, project, manuscript_items, reference_items):
     return sorted(candidates,key=lambda item:(item['reference_only'],key(item['canonical']),item['id']))
 
 
-def preview(conn, project_id=None, batch_id=None, reference_ids=None):
+def _reviewed_items(conn, project_id, items, references):
+    """Replay a paper's audited decisions only while the reviewed inputs still match."""
+    reviews = defaultdict(dict)
+    for row in conn.execute('SELECT * FROM term_candidate_reviews WHERE project_id=?', (project_id,)):
+        reviews[row['candidate_id']][row['input_hash']] = row
+    if not reviews:
+        return items
+    selected = {r['source_id']: r for r in references if r['selected']}
+    def in_scope(source):
+        if source.get('file_content_hash'):
+            row = conn.execute('SELECT content FROM files WHERE project_id=? AND path=?',
+                               (project_id,source['source_id'])).fetchone()
+            return bool(row and manuscript_plan.key(row['content']) == source['file_content_hash'])
+        if source['kind'] != 'reference':
+            return True
+        ref = selected.get(source['source_id'])
+        return bool(ref and ref['version'] == source['version']
+                    and (not source.get('attachment_id') or (
+                        ref['status'] in ('excerpt','fulltext') and ref['attachment_id'] == source['attachment_id']
+                        and ref['attachment_version'] == source.get('attachment_version'))))
+
+    results = []
+    covered = set()
+    for item in items:
+        matches = reviews.get(item['id'])
+        row = matches.get(manuscript_plan.key(item)) if matches else None
+        if row is None:
+            results.append(item)
+            continue
+        details = json.loads(row['details'])
+        if not all(in_scope(s) for s in details.get('sources', [])):
+            results.append(item)
+            continue
+        if row['decision'] == 'exclude':
+            continue
+        if row['decision'] == 'covered':
+            target = conn.execute("""SELECT id,term,definition,aliases,version FROM terms
+                WHERE project_id=? AND id=? AND version=? AND status='active'""",
+                (project_id,row['target_id'],row['target_version'])).fetchone()
+            if not target:
+                results.append(item)
+                continue
+            if target['id'] in covered:
+                continue
+            covered.add(target['id'])
+            evidence = [s for s in _historical_sources(conn,project_id,target['id'],target['version']) if in_scope(s)]
+            target = dict(target) | {'sources':evidence}
+            item = item | {'status':'covered','target':target,'existing':[target],'canonical':target['term'],
+                           'aliases':names(target['aliases']),'definition':target['definition'],'sources':evidence}
+        else:
+            # Use the verified passages and canonical spelling when suggesting a new term.
+            item = item | {k:details[k] for k in ('canonical','aliases','sources','definition','evidence_state') if k in details}
+        results.append(item | {'reason':row['reason'],'reviewed':True})
+    return results
+
+
+def preview(conn, project_id=None, batch_id=None, reference_ids=None, *, use_reviews=True):
     batch = _batch(conn, project_id, batch_id)
     project_id = project_id or (batch['project_id'] if batch else None)
     project = _project(conn, project_id)
@@ -377,6 +446,8 @@ def preview(conn, project_id=None, batch_id=None, reference_ids=None):
         if ref in selected:
             reference_items.extend(items)
     items = _compare(conn, project, manuscript_items, reference_items)
+    if use_reviews:
+        items = _reviewed_items(conn, project_id, items, references)
     summary = {'manuscript':len({key(item['term']) for item in manuscript_items}), 'references':len({key(item['term']) for item in reference_items}),
                'merged':len(items),'conflicts':sum(item['status']=='conflict' for item in items),
                'missing_fulltext':sum(row['selected'] and row['status']!='fulltext' for row in references),
@@ -405,13 +476,50 @@ def history(conn, project_id, term_id):
     return {'term':dict(term),'versions':versions}
 
 
+def _imported_sources(conn, project_id, batch_id, evidence, meaning):
+    _batch(conn, project_id, batch_id)
+    sources = {}
+    result = []
+    for ref in evidence:
+        source_id, fragment_id, quote = (ref.get(field) for field in ('source_id', 'fragment_id', 'quote'))
+        if not source_id or not fragment_id or not quote:
+            raise _error('term_source_unavailable', '导入术语需要可定位的原件、片段及摘录。')
+        if source_id not in sources:
+            source = manuscript_import.public_source(manuscript_import.source_row(conn, batch_id, source_id))
+            sources[source_id] = source, {part['id']: part for part in source['fragments']}
+        source, fragments = sources[source_id]
+        fragment = fragments.get(fragment_id)
+        if not fragment or fragment.get('issue') or quote not in fragment['text']:
+            raise _error('term_source_unavailable', '所选原稿片段或摘录已变化，请刷新导入预览。', 409)
+        result.append(manuscript_plan.excerpt(source, fragment, quote) | {
+            'kind': 'manuscript', 'version': manuscript_plan.key(fragment['heading'], fragment['text']),
+            'definition': meaning, 'url': f'/api/manuscript-imports/{batch_id}/sources/{source_id}/original',
+        })
+    if not result:
+        raise _error('term_source_unavailable', '导入术语需要至少一个原稿片段。')
+    return _evidence(result)
+
+
 def edit_term(conn, project_id, term_id, payload):
+    return _write_term(conn, project_id, term_id, payload)
+
+
+def write_imported_term(conn, project_id, term_id, *, expected_version, definition, request_id, batch_id, evidence):
+    """Replace the definition within the importer's transaction and return its saved version."""
+    payload = {'expected_version': expected_version, 'definition': definition, 'request_id': request_id}
+    return _write_term(conn, project_id, term_id, payload, batch_id=batch_id, evidence=evidence)
+
+
+def _write_term(conn, project_id, term_id, payload, *, batch_id=None, evidence=()):
     from paperpilot.services.domain_reference_terms import normalized_edit, validate_names
 
     manuscript_import.begin(conn)
     agent_actions.require_writable(conn, project_id)
     scope = 'term-edit:' + project_id
     signature = manuscript_plan.key(term_id, payload)
+    if batch_id is not None:
+        scope = 'term-import:' + project_id
+        signature = manuscript_plan.key(term_id, payload, batch_id, evidence)
     request_id = payload['request_id']
     receipt = conn.execute('SELECT fingerprint,result FROM term_comparison_receipts WHERE scope=? AND request_id=?',
                            (scope, request_id)).fetchone()
@@ -426,12 +534,17 @@ def edit_term(conn, project_id, term_id, payload):
         raise _error('term_missing', '找不到本论文的术语。', 404)
     if original['version'] != payload['expected_version']:
         raise _error('term_version_conflict', '论文术语已有新版本，请核对后重新修改。', 409)
-    changes = normalized_edit(payload)
+    old_sources = _historical_sources(conn, project_id, term_id, original['version'])
+    if batch_id is None:
+        changes = normalized_edit(payload)
+        sources = old_sources
+    else:
+        changes = {'definition': payload['definition']}
+        sources = _imported_sources(conn, project_id, batch_id, evidence, changes['definition'])
     result = original
-    if any(original[field] != value for field, value in changes.items()):
-        validate_names(changes, terms, term_id)
-        sources = _historical_sources(conn, project_id, term_id, original['version'])
-        _snapshot(conn, original, sources)
+    if sources != old_sources or any(original[field] != value for field, value in changes.items()):
+        validate_names(original | changes, terms, term_id)
+        _snapshot(conn, original, old_sources)
         result = original | changes | {'version': original['version'] + 1}
         conn.execute('UPDATE terms SET term=?,definition=?,aliases=?,version=? WHERE project_id=? AND id=?',
                      (result['term'], result['definition'], result['aliases'], result['version'], project_id, term_id))
@@ -443,8 +556,17 @@ def edit_term(conn, project_id, term_id, payload):
 
 
 def apply(conn, payload, project_id=None, batch_id=None, seed_workspace=None):
+    from paperpilot.services.domain_reference_terms import validate_names
+
     scope = f'batch:{batch_id}' if batch_id else f'project:{project_id}'
-    signature = manuscript_plan.key(payload)
+    # Preserve retry fingerprints issued before manual definitions and alias replacement were added.
+    new_defaults = {'definition': None, 'replace_aliases': False}
+    receipt_decisions = {
+        item_id: {name: value for name, value in choice.items()
+                  if name not in new_defaults or value != new_defaults[name]}
+        for item_id, choice in payload['decisions'].items()
+    }
+    signature = manuscript_plan.key(payload | {'decisions': receipt_decisions})
     manuscript_import.begin(conn)
     prior=conn.execute('SELECT fingerprint,result FROM term_comparison_receipts WHERE scope=? AND request_id=?',(scope,payload['request_id'])).fetchone()
     if prior:
@@ -466,11 +588,14 @@ def apply(conn, payload, project_id=None, batch_id=None, seed_workspace=None):
     items={item['id']:item for item in current['items']}
     outcomes=[]
     touched=set()
+    reviewed_adoptions={}
     active={key(row['term']):row['id'] for row in conn.execute("SELECT id,term FROM terms WHERE project_id=? AND status='active'",(project_id,))}
     for item_id, choice in payload['decisions'].items():
         item=items.get(item_id)
         if not item:
             raise _error('term_candidate_missing','选中的术语不在本次预览。')
+        if item.get('reviewed') and item['status'] == 'covered':
+            raise _error('term_already_reviewed','该候选已核对并归入论文术语。',409)
         action=choice['action']
         if action=='separate' and not choice.get('canonical'):
             raise _error('term_resolution_required','独立保留时请填写可区分的术语名称。')
@@ -500,6 +625,8 @@ def apply(conn, payload, project_id=None, batch_id=None, seed_workspace=None):
             if evidence_id:
                 raise _error('term_definition_conflict', '请在手填定义和原文定义中选择一种。')
             meaning=manuscript_plan.redact(choice['definition'].strip())
+        if choice.get('replace_aliases') and choice.get('aliases') is None:
+            raise _error('term_aliases_required', '替换别名时请提供别名列表，清空时可提供空列表。')
         proposals=choice['aliases'] if choice.get('aliases') is not None else item['aliases']
         retained=names(target['aliases']) if target and not choice.get('replace_aliases') else []
         aliases=_distinct(manuscript_plan.redact(alias.strip()) for alias in [*retained,*proposals]
@@ -507,6 +634,10 @@ def apply(conn, payload, project_id=None, batch_id=None, seed_workspace=None):
         values={'term':canonical,'definition':meaning,'aliases':'，'.join(aliases)}
         if len(values['aliases'])>4000:
             raise _error('term_aliases_too_long','别名超过长度限制，请精简后采纳。')
+        if choice.get('replace_aliases') or item.get('reviewed'):
+            saved_terms = (dict(row) for row in conn.execute(
+                "SELECT id,term,aliases FROM terms WHERE project_id=? AND status='active'", (project_id,)))
+            validate_names(values, saved_terms, target['id'] if target else None)
         if target:
             if target['id'] in touched:
                 raise _error('term_target_repeated','每次只能为同一个已有术语提交一项合并。')
@@ -529,10 +660,25 @@ def apply(conn, payload, project_id=None, batch_id=None, seed_workspace=None):
         touched.add(term['id'])
         active[key(canonical)]=term['id']
         outcomes.append({'item_id':item_id,'id':term['id'],'term':canonical,'version':term['version'],'status':outcome})
+        if item.get('reviewed') and action != 'separate' and len(sources) == len(item['sources']):
+            reviewed_adoptions[item_id] = (term, sources)
         if batch_id and outcome!='covered':
             conn.execute('INSERT OR IGNORE INTO manuscript_applied VALUES(?,?,?,?,?,?)',
                          (batch_id,manuscript_plan.key('term-comparison-adopt',term['id'],term['version']),'terms',canonical,
                           manuscript_plan.dump(outcomes[-1]),manuscript_plan.dump(sources)))
+    if reviewed_adoptions:
+        raw = preview(conn,project_id,batch_id,payload['reference_ids'],use_reviews=False)
+        for item in raw['items']:
+            if item['id'] not in reviewed_adoptions:
+                continue
+            term, sources = reviewed_adoptions[item['id']]
+            if any(match['id'] != term['id'] for match in item['existing']):
+                continue
+            conn.execute('''INSERT OR IGNORE INTO term_candidate_reviews
+                (project_id,candidate_id,input_hash,decision,target_id,target_version,reason,details)
+                VALUES(?,?,?,'covered',?,?,?,?)''',
+                (project_id,item['id'],manuscript_plan.key(item),term['id'],term['version'],
+                 '已将复核后的用法和出处收录到此论文术语。',manuscript_plan.dump({'sources':sources})))
     result={'project_id':project_id,'items':outcomes}
     conn.execute('INSERT INTO term_comparison_receipts VALUES(?,?,?,?)',(scope,payload['request_id'],signature,manuscript_plan.dump(result)))
     return result

@@ -104,16 +104,62 @@ def grouping_requested(instruction):
                 not re.search(r"按.{1,18}分组.{0,4}(?:统计|计算|求和|均值|平均)", instruction))
 
 
+def _group_scope(conn, pid):
+    items = result_library.grouping_inventory(conn, pid, _collection_entries(conn, pid))[:64]
+    descriptors = list(result_library.grouping_descriptors(items))
+    keys = [result_library.item_key(item) for item in items]
+    fingerprint = chat.fingerprint([(key, item.get("version_id"), item.get("version_no"), desc)
+                                    for key, item, desc in zip(keys, items, descriptors)])
+    return items, descriptors, keys, fingerprint
+
+
+def _prepare_grouping(conn, pid, payload, material, plan, turn_text):
+    _, items, _, fingerprint = _group_scope(conn, pid)
+    source = {"inventory":fingerprint, "layout_version":result_library.layout_version(conn, pid)}
+    material["manifest"]["result_groups"] = source
+    return {"state":{"_result_grouping":True}, "authority":{"result_groups":source},
+            "public":{"result_group_preview":items}}
+
+
+def _validate_grouping(conn, pid, manifest):
+    _, _, _, fingerprint = _group_scope(conn, pid)
+    if manifest.get("result_groups") != {"inventory":fingerprint, "layout_version":result_library.layout_version(conn, pid)}:
+        raise ProjectServiceError(409, "result_layout_stale", "结果库的条目、版本或分组已变化，请重新预检。")
+
+
+def _group_preview(conn, pid, payload, version, selection):
+    items, _, keys, fingerprint = _group_scope(conn, pid)
+    if result_library.layout_version(conn, pid) != version or payload.get("inventory") != fingerprint:
+        raise ProjectServiceError(409, "result_layout_stale", "结果版本或现有分组已变化，请重新生成分组候选。")
+    groups = payload.get("groups")
+    result_library.validated_layout(groups, set(keys))
+    titles = {key: item["display_title"] for key,item in zip(keys, items)}
+    return {"groups":[{"name":group["name"], "type":result_library.CATEGORIES[group["type"]],
+                       "members":[titles[key] for key in group["items"]]} for group in groups],
+            "manual_labels":"已有手工分组优先显示。"}
+
+
+def _group_apply(conn, pid, payload, version, selection, request_id):
+    _group_preview(conn, pid, payload, version, selection)
+    keys = {result_library.item_key(item) for item in result_library.grouping_inventory(conn, pid, _collection_entries(conn, pid))}
+    count = result_library.write_layout(conn, pid, payload["groups"], keys)
+    return {"grouped_count":count, "version":result_library.layout_version(conn, pid)}
+
+
+def install_review(adapters):
+    agent_actions.register_operation(adapters, "result_groups", title="结果库分组", preview=_group_preview, apply=_group_apply)
+
+
 def group_library_tool(_args, context):
     conn, pid, cid = context["conn"], context["project_id"], context["conversation_id"]
     if not cid or not context.get("call_plain") or not grouping_requested(context["state"].get("instruction", "")):
         raise ProjectServiceError(422, "result_group_task_required", "请在论文对话中提出结果库分组任务。")
     agent_actions.require_writable(conn, pid)
-    items = result_library.grouping_inventory(conn, pid, _collection_entries(conn, pid))[:64]
+    items, descriptors, keys, fingerprint = _group_scope(conn, pid)
+    version = result_library.layout_version(conn, pid)
     if not items:
         raise ProjectServiceError(422, "result_group_items_missing", "当前没有可整理的结果条目。")
-    descriptors = list(result_library.grouping_descriptors(items))
-    ids = {desc["id"]: result_library.item_key(item) for desc, item in zip(descriptors, items)}
+    ids = {desc["id"]:key for desc,key in zip(descriptors, keys)}
     types = {key: result_library.CATEGORIES[key] for key in result_library.DATA_CATEGORIES}
     prompt = ("你在整理科研结果库的折叠目录。按数据类型分组，在类型内将共享原件、同算例跨网格、"
               "列结构或图表关系相近的条目合并为有意义的中文子组。共享来源只是一项线索。"
@@ -133,13 +179,12 @@ def group_library_tool(_args, context):
         groups = [{**group, "items": [ids[str(key)] for key in group["items"]]} for group in groups]
     except (ValueError, AttributeError, KeyError, TypeError) as exc:
         raise ProjectServiceError(422, "invalid_result_groups", "模型返回的分组方案格式有误。") from exc
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
-        current = {result_library.item_key(item) for item in result_library.grouping_inventory(conn, pid, _collection_entries(conn, pid))}
-        count = result_library.write_layout(conn, pid, groups, current & set(ids.values()))
-        card = make_card(conn, pid, cid, "library", {"title": "已整理结果分组", "query": "", "grouped_count": count})
-    return {"cards": [{"kind": "result_work", "id": card["id"], "project_id": pid, "conversation_id": cid,
-                       "title": "结果分组"}], "complete": True}
+    from paperpilot.services import agent_business_tools
+    proposal = agent_business_tools.propose("result_groups", {
+        "payload":{"groups": groups, "inventory":fingerprint}, "base_version": version}, context)["proposal"]
+    # The full diff stays in the author's review card. Only this pointer returns to the model.
+    pointer = {k: proposal[k] for k in ("id", "kind", "status", "project_id", "conversation_id", "title", "target", "base_version")}
+    return {"cards":[pointer], "complete": True}
 
 
 def label_library_item(conn, pid, kind, item_id, title, group):
@@ -449,7 +494,7 @@ def _reference(conn, pid, cid, data):
     return None
 
 
-def turn(conn, root, pid, cid, data, *, candidate_only=False):
+def turn(conn, root, pid, cid, data, *, candidate_only=False, pinned=False):
     chat.get(conn, pid, cid)
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
@@ -461,7 +506,9 @@ def turn(conn, root, pid, cid, data, *, candidate_only=False):
     attaches = conn.execute("""SELECT id, filename, sha256, result_bytes FROM agent_attachments
         WHERE project_id=? AND conversation_id=? AND status='active' AND result_bytes IS NOT NULL ORDER BY created_at DESC""",
                             (pid, cid)).fetchall()
-    mode = _mode(text, ref, attaches)
+    mode = _mode(text, ref, [] if pinned else attaches)
+    if pinned and mode not in {"chart","derive","table"}:
+        return {"handled": False}
     datasets = results.list_datasets(conn, pid) if mode else []
     if not mode or (candidate_only and mode in {"save", "insert"}) or (
         mode == "chart" and not datasets and not ref and not re.search("数据|剖面|Lax|WENO|坐标轴", text, re.I)
@@ -502,7 +549,9 @@ def turn(conn, root, pid, cid, data, *, candidate_only=False):
                 fixed = {**_labels_for(entries, ref["source"]), **ref["source"]}
             if ref and ref.get("receipt", {}) and ref["receipt"].get("dataset_id") and ref["kind"] in {"upload", "derive"}:
                 fixed = {**_labels_for(entries, ref["receipt"]), **_stable_pointer(ref["receipt"])}
-            options = _dataset_options(entries, datasets, text, fixed)
+            if pinned and not fixed:
+                raise ProjectServiceError(422, "result_source_unavailable", "所选对象没有关联的结果数据版本。")
+            options = [fixed] if pinned else _dataset_options(entries, datasets, text, fixed)
             if not options:
                 raise ProjectServiceError(422, "missing_result_source", "当前论文没有匹配的数据，请补充算例或添加附件。")
             if len(options) > 1:
@@ -525,19 +574,25 @@ def turn(conn, root, pid, cid, data, *, candidate_only=False):
                          "version_id": data.get("version_id")})
         reply = exc.message
     conn.execute("RELEASE result_turn")
-    if card and card["kind"] in {"chart", "table", "derive"} and re.search(r"创新|主张|贡献|novelty|contribution", text, re.I):
-        from paperpilot.services import innovation_points
-        claims = innovation_points.context(conn, pid)
-        if claims:
-            stored = card_row(conn, pid, cid, card["id"])
-            payload = json.loads(stored["payload"]) | {"innovation_claims": claims["items"]}
-            conn.execute("UPDATE result_chat_cards SET payload=? WHERE id=? AND project_id=? AND conversation_id=?",
-                         (chat.compact(payload), card["id"], pid, cid))
-            innovation_points.record_usage(conn, pid, innovation_points.references(claims), "result_card", card["id"], cid, card["title"])
-            card = read_card(conn, pid, cid, card["id"])
+    if card:
+        card = annotate_card(conn, pid, cid, card, text)
     if not candidate_only:
         _message(conn, pid, cid, text, card, reply)
     return _remember(conn, pid, cid, data, {"handled": True, "card": card, "message": reply})
+
+
+def annotate_card(conn, pid, cid, card, instruction):
+    from paperpilot.services import agent_module_context as inputs
+    manifest, notes = inputs.artifact_inputs(conn, pid, "results", card["kind"], instruction)
+    if notes:
+        stored = card_row(conn, pid, cid, card["id"])
+        payload = json.loads(stored["payload"]) | {"module_context": manifest, "module_annotations": notes}
+        conn.execute("UPDATE result_chat_cards SET payload=? WHERE id=? AND project_id=? AND conversation_id=?",
+                     (chat.compact(payload), card["id"], pid, cid))
+        inputs.record_usage(conn, pid, {key:item["references"] for key,item in notes.items()},
+                            "result_card", card["id"], cid, card["title"])
+        return read_card(conn, pid, cid, card["id"])
+    return card
 
 
 def prepare_tool(args, context):
@@ -548,12 +603,20 @@ def prepare_tool(args, context):
         return {"ok": False, "error_code": "result_task_missing", "error": "需要论文会话和明确的结果任务。"}
     request_id = "result-agent:" + chat.fingerprint({"run": context["run_id"], "instruction": instruction})
     try:
-        result = turn(conn, None, pid, cid, {"instruction": instruction, "request_id": request_id}, candidate_only=True)
+        targets = context.get("module_targets") or {}
+        selected = targets.get("results") or targets.get("images")
+        data = {"instruction": instruction, "request_id": request_id}
+        if selected:
+            data["dataset_id" if "results" in targets else "asset_id"] = selected["id"]
+            data["version_id"] = selected["version"]
+        result = turn(conn, None, pid, cid, data, candidate_only=True, pinned=bool(selected))
     except ProjectServiceError as exc:
         return {"ok": False, "error_code": exc.code, "error": "暂时无法准备结果。请检查当前论文的使用权限。"}
     if not result["handled"]:
         return {"ok": False, "error_code": "result_task_unclear", "error": "请明确组织、检索或绘图目标，或请作者补充。"}
     card = result["card"]
+    from paperpilot.services import agent_module_context
+    agent_module_context.remember_candidates(conn, context["run_id"], [card])
     return {"cards": [{"kind": "result_work", "id": card["id"], "project_id": pid, "conversation_id": cid,
                        "title": "本地结果"}], "complete": True}
 
@@ -564,6 +627,10 @@ def _confirm(conn, root, pid, cid, row):
         return card["receipt"]
     if row["state"] != "ready":
         raise ProjectServiceError(409, "result_not_ready", "请先查看或重新生成候选。")
+    from paperpilot.services import agent_module_context
+    if card.get("module_context"):
+        agent_module_context.require_current(conn, pid, card["module_context"], used_only=True)
+    agent_module_context.review_linked_candidate(conn, pid, row["id"])
     kind, request_id = row["kind"], f'result-chat:{row["id"]}'
     if kind == "chart":
         content = row["svg"]
@@ -638,6 +705,9 @@ def decide(conn, root, pid, cid, card_id, data):
             response = _prepare_upload(conn, pid, cid, attach, card["instruction"], results.list_datasets(conn, pid))
         else:
             response = _prepare_result(conn, pid, cid, item, card["instruction"], card["mode"], card.get("reference"))
+        response = annotate_card(conn, pid, cid, response, card["instruction"])
+        from paperpilot.services import agent_module_context
+        agent_module_context.review_linked_candidate(conn, pid, card_id, successor=response['id'])
         conn.execute("UPDATE result_chat_cards SET state='resolved',receipt=? WHERE id=?",
                      (chat.compact({"card_id": response["id"]}), card_id))
         _message(conn, pid, cid, "", response, "")
@@ -647,3 +717,13 @@ def decide(conn, root, pid, cid, card_id, data):
     else:
         raise ProjectServiceError(409, "result_choice_changed", "此选择已经处理，请打开最新结果。")
     return _remember(conn, pid, cid, data | {"card_id": card_id}, response)
+
+
+from paperpilot.services.agent_policies import Policy
+AGENT_POLICY = Policy("result_groups","result-library",
+    lambda p:bool(p.get("conversation_id") and not (p.get("structure_workspace_id") or p.get("structure_mode"))
+                  and grouping_requested(p.get("instruction",""))),
+    _prepare_grouping, ("group_result_library",),
+    allowed=lambda s:("group_result_library",), isolated=True,
+    instruction=lambda s:"作者要求整理当前论文的结果库。调用 group_result_library 提出分组候选，请作者审阅后采纳。",
+    legacy=lambda s:bool(s.get("_result_grouping")), revision=2, validate=_validate_grouping)

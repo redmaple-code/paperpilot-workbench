@@ -264,7 +264,8 @@ def _record(conn, domain_id, request_id, candidate, signature, snapshot):
 def decide(conn, domain_id, candidate_id, payload):
     if not conn.in_transaction:
         conn.execute('BEGIN IMMEDIATE')
-    signature = manuscript_plan.key(candidate_id, payload)
+    signature = manuscript_plan.key(candidate_id, {name: value for name, value in payload.items()
+                                                   if name != 'edits' or value is not None})
     replay = conn.execute(
         'SELECT payload_hash,snapshot FROM domain_reference_term_decisions WHERE domain_id=? AND request_id=?',
         (domain_id, payload['request_id'])).fetchone()
@@ -362,7 +363,7 @@ def with_provenance(conn, domain_id, terms):
     return terms
 
 
-def edit_term(conn, domain_id, term_id, payload):
+def save_term(conn, domain_id, term_id, payload):
     if not conn.in_transaction:
         conn.execute('BEGIN IMMEDIATE')
     signature = manuscript_plan.key(term_id, payload)
@@ -371,28 +372,33 @@ def edit_term(conn, domain_id, term_id, payload):
                           (domain_id, request_id)).fetchone()
     if replay:
         if replay['payload_hash'] != signature:
-            raise ProjectServiceError(409, 'idempotency_key_reused', '请求编号已用于另一次领域术语修改。')
+            raise ProjectServiceError(409, 'idempotency_key_reused', '请求编号已用于另一次领域术语保存。')
         return json.loads(replay['snapshot'])
     version = _version(conn, domain_id)
     if version != payload['expected_version']:
-        raise ProjectServiceError(409, 'domain_version_conflict', '领域库已有新版本，请核对后重新修改。')
+        raise ProjectServiceError(409, 'domain_version_conflict', '领域库已有新版本，请核对后重新保存。')
     current = domain_workspace.list_domain_terms(conn, domain_id, version)
     original = next((term for term in current if term['id'] == term_id), None)
-    if original is None:
+    if term_id is not None and original is None:
         raise ProjectServiceError(404, 'domain_term_missing', '当前领域版本中没有该术语。')
     changes = normalized_edit(payload)
-    if all(original[field] == value for field, value in changes.items()):
-        return with_provenance(conn, domain_id, [original])[0]
-    validate_names(changes, current, term_id)
-    old = with_provenance(conn, domain_id, [dict(original)])[0]
-    version = domain_workspace.publish_term_version(
-        conn, domain_id, version, 'term-edit:' + request_id, [original | changes], [term_id],
-    )
-    domain_resources.sync_term_resource(conn, domain_id, original, changes)
-    result = next(term for term in domain_workspace.list_domain_terms(conn, domain_id, version)
-                  if term['term'] == changes['term'])
-    if old.get('reference_sources'):
-        result['reference_sources'] = old['reference_sources']
+    result = with_provenance(conn, domain_id, [dict(original)])[0] if original else {}
+    if original is None or any(original[field] != value for field, value in changes.items()):
+        validate_names(changes, current, term_id)
+        sources = result.get('reference_sources')
+        version = domain_workspace.publish_term_version(
+            conn, domain_id, version, 'term-edit:' + request_id, [(original or {}) | changes],
+            [term_id] if original else [],
+        )
+        if original:
+            domain_resources.sync_term_resource(conn, domain_id, original, changes)
+        else:
+            domain_workspace.add_domain_resource(conn, domain_id, 'term', changes['term'],
+                                                 changes['definition'], add_term=False)
+        result = next(term for term in domain_workspace.list_domain_terms(conn, domain_id, version)
+                      if term['term'] == changes['term'])
+        if sources:
+            result['reference_sources'] = sources
     conn.execute('INSERT INTO domain_term_edits VALUES(?,?,?,?,?)',
                  (domain_id, request_id, signature, version, json.dumps(result, ensure_ascii=False)))
     return result

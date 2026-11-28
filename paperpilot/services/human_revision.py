@@ -326,3 +326,26 @@ def update_event_status(
         from paperpilot.services.style_learning import best_effort_capture, capture_rejection
         row = conn.execute("SELECT candidate_id FROM assist_action_events WHERE project_id=? AND request_id=?", (project_id, request_id)).fetchone()
         best_effort_capture(conn, project_id, capture_rejection, candidate_id or (row["candidate_id"] if row else None))
+
+
+def agent_modes(conn, scope):
+    return [dict(r) for r in conn.execute("""SELECT id,mode_version AS version,state,status,workflow_version
+        FROM human_revision_modes WHERE project_id=? AND status='active'""",(scope.project_id,))]
+
+
+def agent_events(conn, scope):
+    return [dict(r) for r in conn.execute("""SELECT id,created_at AS version,action_type,status,candidate_id
+        FROM assist_action_events WHERE project_id=? ORDER BY created_at DESC,id LIMIT 20""",(scope.project_id,))]
+
+
+def agent_recovery(conn, scope):
+    return [dict(r) for r in conn.execute("""SELECT copy_id AS id,updated_at AS version,target_kind,target_path,base_version
+        FROM revision_draft_copies WHERE project_id=? ORDER BY updated_at DESC,copy_id LIMIT 20""",(scope.project_id,))]
+
+
+def agent_copy(conn, pid, target):
+    row = conn.execute("SELECT copy_id AS id,updated_at AS version,target_kind,target_path,content FROM revision_draft_copies WHERE project_id=? AND copy_id=?",
+                       (pid,target["id"])).fetchone()
+    if not row or str(row["version"])!=target["version"]:
+        raise ProjectServiceError(409,"module_target_changed","所选稿件版本已变化或不属于当前论文。")
+    return dict(row)

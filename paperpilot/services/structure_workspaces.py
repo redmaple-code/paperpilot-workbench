@@ -7,6 +7,7 @@ import json
 import re
 import uuid
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 from paperpilot.services import outline, workflow, logic_graph, structure_graph as graph
 from paperpilot.services.agent_actions import require_writable
@@ -61,17 +62,15 @@ def receipt(conn, pid, wid, operation, data, digest, result):
 
 
 def idea_context(conn, pid, *, include_innovation_candidates=False):
+    from paperpilot.services import agent_conversations, research_design
     snapshot = workflow.current_snapshot(conn, pid)
     plan = plan_from_snapshot(snapshot)
     stage = plan["stages"][0]
-    snapshots = conn.execute("SELECT version,created_at,stage_outputs_json FROM workflow_snapshots WHERE project_id=? ORDER BY version", (pid,)).fetchall()
-    branches = {s["version"]: json.loads(s["stage_outputs_json"]).get("startup_plan", {}).get("branch_id") for s in snapshots}
+    snapshots = workflow.branch_history(conn, pid)
+    branches = {s["version"]: s["branch_id"] for s in snapshots}
 
     def message_in_branch(message):
-        context = json.loads(message["context_json"])
-        if context.get("action_id") or context.get("stage_id", "STAGE-01") != "STAGE-01":
-            return False
-        branch = context.get("branch_id")
+        branch = message["context"].get("branch_id")
         if branch is None:
             created = message["run_created_at"] or message["created_at"]
             prior = [s for s in snapshots if s["created_at"] <= created]
@@ -82,19 +81,16 @@ def idea_context(conn, pid, *, include_innovation_candidates=False):
         if value and (field != "contribution" or include_innovation_candidates):
             pieces.append({"text": field + "\n" + value, "origin_locator": {"kind": "stage_field", "stage_id": "STAGE-01", "field": field,
                           "status": stage["status"], "workflow_version": snapshot["version"]}})
-    messages = conn.execute("""SELECT m.*,r.created_at AS run_created_at FROM agent_messages m LEFT JOIN agent_runs r ON r.id=m.run_id
-        WHERE m.project_id=? AND m.role IN ('user','assistant') AND (r.stage_id='STAGE-01' OR m.run_id='')
-        ORDER BY m.created_at,m.conversation_id,m.seq""", (pid,)).fetchall()
-    messages = [m for m in messages if message_in_branch(m)]
+    messages = [m for m in agent_conversations.stage_messages(conn, pid, stage["id"]) if message_in_branch(m)]
     for message in messages:
         if message["text"]:
             pieces.append({"text": message["role"] + "\n" + message["text"], "origin_locator": {"kind": "message", "id": message["id"],
                           "conversation_id": message["conversation_id"], "seq": message["seq"]}})
-    candidates = conn.execute("SELECT * FROM research_design_candidates WHERE project_id=? AND stage_id='STAGE-01' ORDER BY created_at", (pid,)).fetchall()
+    candidates = research_design.stage_candidate_sources(conn, pid, stage["id"], include_text=include_innovation_candidates)
     candidates = [c for c in candidates if branches.get(c["base_workflow_version"]) == plan.get("branch_id")]
     if include_innovation_candidates:
         for candidate in candidates:
-            pieces.append({"text": "创意候选（" + candidate["status"] + "）\n" + candidate["cards_json"] + "\n采用记录\n" + candidate["applied_card_json"], "origin_locator": {"kind": "candidate", "id": candidate["id"],
+            pieces.append({"text": candidate["text"], "origin_locator": {"kind": "candidate", "id": candidate["id"],
                           "status": candidate["status"]}})
     # Content identity excludes unrelated workflow position changes.
     identity = [{"text": p["text"], "origin_locator": {k: v for k, v in p["origin_locator"].items() if k != "workflow_version"}} for p in pieces]
@@ -209,11 +205,17 @@ def create(conn, pid, data, manuscript=None):
 
 
 def imported_manuscripts(conn, pid):
-    return [dict(row) for row in conn.execute(
-        """SELECT id, name FROM manuscript_batches AS batch
-           WHERE project_id=? AND EXISTS (
-               SELECT 1 FROM manuscript_applied WHERE batch_id=batch.id AND module='manuscript')
-           ORDER BY updated_at DESC""", (pid,))]
+    from paperpilot.services import manuscript_import
+    return [{"id": row["id"], "name": row["name"]} for row in manuscript_import.adopted_manuscripts(conn, pid)]
+
+
+def draft_resource_url(conn, project_id, draft_id, version):
+    row = conn.execute("""SELECT d.workspace_id FROM structure_drafts d JOIN structure_workspaces w
+        ON d.workspace_id=w.id AND w.project_id=d.project_id WHERE d.id=? AND d.project_id=? AND d.revision=?""",
+        (draft_id, project_id, version)).fetchone()
+    if row:
+        return (f"/api/projects/{quote(project_id, safe='')}/structure-workspaces/"
+                f"{quote(row['workspace_id'], safe='')}/drafts/{quote(draft_id, safe='')}?version={quote(str(version), safe='')}")
 
 
 def create_from_manuscript(conn, pid, batch_id):
@@ -268,8 +270,8 @@ def attach_import_evidence(workspace, links):
             edge["source_refs"] = copy.deepcopy(nodes[edge["to"]]["source_refs"])
 
 
-def write(conn, pid, wid, data, operation="commands", domain_updates=None):
-    from paperpilot.services import innovation_points
+def write(conn, pid, wid, data, operation="commands", domain_updates=None, source_artifact=None, *, historical_refs=()):
+    from paperpilot.services import agent_module_context as inputs
     require_writable(conn, pid)
     digest, prior = replay(conn, pid, wid, operation, data)
     if prior is not None:
@@ -280,8 +282,8 @@ def write(conn, pid, wid, data, operation="commands", domain_updates=None):
     current = json.loads(saved["workspace_json"])
     if data.get("source_hash") != current["source"]["content_hash"]:
         graph.fail("来源已变化。", "source_context_stale", 409)
-    refs = innovation_points.usage_references(conn, pid, "structure_workspace", wid,
-                                               data.get("revision") if operation == "restore" else saved["revision"])
+    origin = source_artifact or ("structure_workspace", wid, data.get("revision") if operation == "restore" else saved["revision"])
+    used = inputs.stored_usage(conn, pid, *origin, validate=False)
     if operation == "restore":
         old = conn.execute("SELECT workspace_json FROM structure_workspace_versions WHERE project_id=? AND workspace_id=? AND revision=?",
                            (pid, wid, data.get("revision"))).fetchone()
@@ -292,9 +294,9 @@ def write(conn, pid, wid, data, operation="commands", domain_updates=None):
         draft = read_draft(conn, pid, wid, data["draft_id"])
         if draft["state"] not in {"partial", "ready"} or draft["base_revision"] != saved["revision"]:
             graph.fail("草稿基线已过期。", "workspace_stale", 409)
-        refs = draft.get("innovation_refs", [])
-        if not innovation_points.references_current(conn, pid, refs):
-            graph.fail("论文创新点已变化，请重新生成结构草稿。", "innovation_context_stale", 409)
+        origin = ("structure_draft", draft["id"], draft["version"])
+        used = inputs.review_artifact(conn, pid, origin, run_id=draft["run_id"])
+        inputs.bind_artifact_run(conn, pid, origin, draft["run_id"])
         value = draft["workspace"]
         value.pop("preview_mode", None)
         for items in (value["graph"]["nodes"], value["graph"]["edges"]):
@@ -312,7 +314,9 @@ def write(conn, pid, wid, data, operation="commands", domain_updates=None):
     stamp = now()
     conn.execute("UPDATE structure_workspaces SET revision=?,workspace_json=?,updated_at=? WHERE id=?", (revision, graph.compact(value), stamp, wid))
     conn.execute("INSERT INTO structure_workspace_versions VALUES(?,?,?,?,?,?)", (pid, wid, revision, graph.compact(value), operation, stamp))
-    innovation_points.record_usage(conn, pid, refs, "structure_workspace", wid, revision, "已采纳的 Traceify 结构")
+    target = ("structure_workspace", wid, revision)
+    inputs.inherit_artifact(conn, pid, origin, target, historical_refs=historical_refs)
+    inputs.record_usage(conn, pid, used, *target, "已采纳的 Traceify 结构")
     return receipt(conn, pid, wid, operation, data, digest, read(conn, pid, wid))
 
 
@@ -349,22 +353,48 @@ def save_layout(conn, pid, wid, data):
     return receipt(conn, pid, wid, "layout", data, digest, result)
 
 
-def read_draft(conn, pid, wid, did):
-    from paperpilot.services import innovation_points
+def read_draft(conn, pid, wid, did, version=None):
+    from paperpilot.services import agent_module_context as inputs
     row(conn, pid, wid)
     saved = conn.execute("SELECT * FROM structure_drafts WHERE id=? AND project_id=? AND workspace_id=?", (did, pid, wid)).fetchone()
     if saved is None:
         graph.fail("草稿不存在。", "resource_not_found", 404)
+    if version is not None and saved["revision"] != version:
+        graph.fail("所选草稿版本已经更新，请重新核对。", "workspace_stale", 409)
     workspace = json.loads(saved["workspace_json"])
     ids = {n["id"] for n in workspace["graph"]["nodes"]}
     workspace["layout"]["positions"].update({key: point for key, point in read_layout(conn, pid, wid, {})["positions"].items() if key in ids})
     value = {"id": did, "version": saved["revision"], "base_revision": saved["base_revision"], "run_id": saved["run_id"],
              "workspace": workspace, "errors": json.loads(saved["errors_json"]), "state": saved["state"]}
-    refs = innovation_points.usage_references(conn, pid, "structure_draft", did, saved["revision"])
-    if refs:
-        value["innovation_refs"] = refs
-        value["innovation_review_required"] = not innovation_points.references_current(conn, pid, refs)
+    artifact = ("structure_draft", did, saved["revision"])
+    value.update(inputs.describe_artifact(conn, pid, artifact, run_id=saved["run_id"]))
+    if value.get("innovation_refs"):
+        value["innovation_review_required"] = value.get("review_code") == "innovation_context_stale"
     return value
+
+
+def edit_draft(conn, pid, wid, did, data):
+    from paperpilot.services import agent_module_context as inputs
+    require_writable(conn, pid)
+    digest, prior = replay(conn, pid, wid, "draft_edit", data)
+    if prior is not None:
+        if prior.get("id") != did:
+            graph.fail("请求编号已经用于另一份草稿。", "idempotency_key_reused", 409)
+        return prior
+    current = read_draft(conn, pid, wid, did)
+    revision = current["version"]
+    if revision != data.get("expected_draft_revision") or current["state"] not in {"partial", "ready"}:
+        graph.fail("草稿已变化。", "workspace_stale", 409)
+    value = graph.apply_commands(current["workspace"], [{"op": "replace_graph", "workspace": data["workspace"]}])
+    conn.execute("UPDATE structure_drafts SET revision=revision+1,workspace_json=?,updated_at=? WHERE id=?",
+                 (graph.compact(value), now(), did))
+    origin = ("structure_draft", did, revision)
+    target = ("structure_draft", did, revision + 1)
+    inputs.bind_artifact_run(conn, pid, origin, current["run_id"])
+    inputs.inherit_artifact(conn, pid, origin, target)
+    inputs.record_usage(conn, pid, inputs.artifact_used_references(conn, pid, origin, run_id=current["run_id"]),
+                        *target, "Traceify 大纲草稿")
+    return receipt(conn, pid, wid, "draft_edit", data, digest, read_draft(conn, pid, wid, did))
 
 
 def record_result(conn, pid, wid, run_id, data, seed_draft_id=None):
@@ -386,12 +416,21 @@ def record_result(conn, pid, wid, run_id, data, seed_draft_id=None):
     seed = read_draft(conn, pid, wid, seed_draft_id) if seed_draft_id and not saved else None
     if seed and (seed["base_revision"] != current["version"] or seed["state"] not in {"partial", "ready"}):
         graph.fail("续生成草稿基线已过期。", "workspace_stale", 409)
+    from paperpilot.services import agent_module_context as inputs
+    # A new, authorized generation uses the author's committed workspace and this run's
+    # current inputs. Only a continuation also depends on the unreviewed seed's calls.
+    origin, used = None, {}
+    if saved or seed:
+        origin = ("structure_draft", did, expected) if saved else ("structure_draft", seed["id"], seed["version"])
+        source_run = run_id if saved else seed["run_id"]
+        used = inputs.review_artifact(conn, pid, origin, run_id=source_run)
+        inputs.bind_artifact_run(conn, pid, origin, source_run)
     value = json.loads(saved["workspace_json"]) if saved else copy.deepcopy(seed["workspace"] if seed else current["workspace"])
     value["preview_mode"] = True
     result = data.get("result", {})
     if not isinstance(result, dict):
         graph.fail("结构结果须为对象。")
-    for key in ("nodes", "edges", "groups", "paper_outline", "pending_suggestions", "covered_segment_ids"):
+    for key in ("nodes", "edges", "groups", "paper_outline", "outline_updates", "pending_suggestions", "covered_segment_ids"):
         if key in result and not isinstance(result[key], list):
             graph.fail("结构结果中的集合须为数组。")
     source_ids = {s["id"] for s in value["source"]["segments"]}
@@ -477,8 +516,32 @@ def record_result(conn, pid, wid, run_id, data, seed_draft_id=None):
                 keep("groups", item)
             except (KeyError, TypeError, ValueError, ProjectServiceError) as exc:
                 invalid(raw, exc)
+    updates = result.get("outline_updates")
+    if updates is not None:
+        if not updates or "paper_outline" in result:
+            graph.fail("局部章节修改与完整大纲需择一提交。")
+        sections = {section["section_id"]: section for section in value["paper_outline"]}
+        fields = {"section_id", "title", "purpose", "scope", "parent_id", "position"}
+        seen = set()
+        for update in updates:
+            if not isinstance(update, dict) or set(update) - fields or len(update) < 2:
+                graph.fail("章节修改包含无效字段。")
+            sid = update.get("section_id")
+            if not isinstance(sid, str) or sid not in sections or sid in seen:
+                graph.fail("章节修改须引用唯一的现有章节。", "invalid_reference")
+            for key in ("title", "purpose", "scope"):
+                if key in update and not isinstance(update[key], str):
+                    graph.fail("章节标题、目标与范围须为文字。")
+            if "parent_id" in update and update["parent_id"] is not None and not isinstance(update["parent_id"], str):
+                graph.fail("父章节须引用现有章节。", "invalid_reference")
+            if "position" in update and (type(update["position"]) is not int or update["position"] < 0):
+                graph.fail("章节顺序须为非负整数。")
+            seen.add(sid)
+            sections[sid].update(update)
+        graph.validate(value)
     if "paper_outline" in result:
         previous = value["paper_outline"]
+        previous_by_id = {section["section_id"]: section for section in previous}
         value["paper_outline"] = []
         pending = list(result["paper_outline"])
         while pending:
@@ -491,7 +554,9 @@ def record_result(conn, pid, wid, run_id, data, seed_draft_id=None):
             for raw in available:
                 pending.remove(raw)
                 try:
-                    item = {**raw, "section_id": raw.get("section_id", raw.get("id")), "node_ids": [stable(n) for n in raw.get("node_ids", [])]}
+                    sid = raw.get("section_id", raw.get("id"))
+                    old = previous_by_id.get(sid, {})
+                    item = {**old, **raw, "section_id": sid, "node_ids": [stable(n) for n in raw.get("node_ids", old.get("node_ids", []))]}
                     value["paper_outline"].append(item)
                     try:
                         graph.validate(value)
@@ -531,9 +596,15 @@ def record_result(conn, pid, wid, run_id, data, seed_draft_id=None):
     errors = [] if result.get("complete") and not batch_errors else errors
     errors.extend(batch_errors)
     graph.validate(value)
-    state = "ready" if result.get("complete") and not errors and set(value["coverage"]) == source_ids and value["source"]["status"] == "complete" else "partial"
+    full_source = set(value["coverage"]) == source_ids and value["source"]["status"] == "complete"
+    state = "ready" if result.get("complete") and not errors and (updates is not None or full_source) else "partial"
     conn.execute("INSERT INTO structure_drafts VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(workspace_id,run_id) DO UPDATE SET revision=excluded.revision,workspace_json=excluded.workspace_json,errors_json=excluded.errors_json,state=excluded.state,updated_at=excluded.updated_at",
                  (did, pid, wid, run_id, expected + 1, saved["base_revision"] if saved else current["version"], graph.compact(value), graph.compact(errors), state, now()))
+    target = ("structure_draft", did, expected + 1)
+    inputs.bind_artifact_run(conn, pid, target, run_id)
+    if origin:
+        inputs.inherit_artifact(conn, pid, origin, target)
+    inputs.record_usage(conn, pid, used, *target, "Traceify 大纲草稿")
     response = {"draft_id": did, "draft_revision": expected + 1, "workspace_id": wid, "state": state,
                 "counts": {k: len(value["graph"][k]) for k in ("nodes", "edges", "groups")},
                 "covered": len(value["coverage"]), "total_segments": len(source_ids), "validation_errors": errors[:10]}

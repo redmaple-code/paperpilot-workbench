@@ -114,12 +114,18 @@ class Ledger:
         if row['cancel_requested'] or row['status']=='cancelled':raise ExecutionStopped('cancelled','已停止；已发出的外部请求可能仍有费用。')
         if row['status']!='running' or row['lease_token']!=self.lease_token:raise ExecutionStopped('lease_lost','运行所有权已变化，停止接收迟到结果。')
         project=self.conn.execute('SELECT archived,lifecycle_state FROM projects WHERE id=?',(row['project_id'],)).fetchone()
-        if project is None or project['archived'] or project['lifecycle_state']=='published':raise ExecutionStopped('read_only','论文已只读或删除，停止后续调用。')
+        if project is None:
+            from paperpilot.services import agent_module_tasks
+            if not agent_module_tasks.valid_unbound_scope(self.conn, row):
+                raise ExecutionStopped('read_only', '论文或模块授权范围已不可用。')
+        elif project['archived'] or project['lifecycle_state']=='published':
+            raise ExecutionStopped('read_only','论文已只读，停止后续调用。')
         manifest = json.loads(row['input_json']).get('_context_manifest') or {}
-        for attachment in manifest.get('attachments') or []:
-            source = self.conn.execute('SELECT status,sha256 FROM agent_attachments WHERE id=? AND project_id=?', (attachment['id'],row['project_id'])).fetchone()
-            if not source or source['status'] != 'active' or source['sha256'] != attachment['sha256']:
-                raise ExecutionStopped('source_revoked','本轮附件已移除或变化，已有结果保留，请核对来源后开始新任务。')
+        from paperpilot.services import agent_attachments
+        try:
+            agent_attachments.validate_manifest(self.conn, row['project_id'], manifest)
+        except ProjectServiceError as exc:
+            raise ExecutionStopped(exc.code, exc.message) from exc
         if self.remaining_seconds()<=0:raise ExecutionStopped('budget_exhausted','运行时间预算已用尽，已有结果保留。')
         return row
 
@@ -129,7 +135,7 @@ class Ledger:
                 'tokens':sum(max(r['actual_tokens'],r['reserved_tokens']) if r['status'] in ('pending','unknown') else r['actual_tokens'] for r in rows),
                 'elapsed':self.elapsed_before+time.monotonic()-self.started}
 
-    def invoke(self,key,kind,name,inputs,fn,*,output_tokens=0,timeout=None):
+    def invoke(self,key,kind,name,inputs,fn,*,output_tokens=0,timeout=None,input_tokens=None):
         self.check()
         digest=store.fingerprint(inputs)
         with self.conn:
@@ -144,6 +150,8 @@ class Ledger:
             used=self.usage()
             # UTF-8 byte length is a conservative upper bound, including tool schemas.
             reserve=len(store.compact(inputs).encode('utf8'))+int(output_tokens)+(1024 if 'messages' in inputs else 0) if kind=='model' else 0
+            if kind == 'model' and input_tokens is not None:
+                reserve = int(input_tokens) + int(output_tokens)
             cap='model_calls' if kind=='model' else 'tool_calls'
             if used[cap]>=self.limits[cap] or used['tokens']+reserve>self.limits['tokens']:
                 raise ExecutionStopped('budget_exhausted','调用次数或token预算不足；未发送，已有结果保留。')

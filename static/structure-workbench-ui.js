@@ -1,5 +1,5 @@
 import {StructureSession} from './structure/session.js';
-import {StructureEditor} from './structure/editor.js?v=20261123-chapter-map-v2';
+import {StructureEditor} from './structure/editor.js?v=20261124-outline-chat';
 
 /* PaperPilot native structure tools. Domain writes use the existing reviewable action service. */
 (() => {
@@ -11,32 +11,43 @@ import {StructureEditor} from './structure/editor.js?v=20261123-chapter-map-v2';
   const shell = document.createElement('section');
   shell.className = 'structure-workbench';
   shell.innerHTML = `
-    <div class="structure-toolbar"><div class="structure-entry"><button class="primary" data-structure-action="idea">从创意生成大纲</button><button data-structure-action="import">导入论文</button><select aria-label="结构工作区" id="structureWorkspace"><option value="">选择构思版本</option></select></div><div class="structure-file-actions"><button data-structure-action="save">保存</button><button data-structure-action="resolve">比较修改</button><details><summary>更多</summary><button data-structure-action="history">版本历史</button><button data-structure-action="reload">重新载入</button></details></div></div>
+    <div class="structure-toolbar">
+      <div class="structure-review" hidden><div><strong>AI 草稿待审</strong><p></p></div><button class="primary" data-structure-action="accept-draft">采用到大纲</button><button data-structure-action="close-draft">返回当前大纲</button><details hidden><summary>查看章节改动</summary><ul></ul></details></div>
+      <button data-structure-action="resolve" hidden>比较并发修改</button>
+      <details class="structure-management"><summary>大纲管理</summary><div class="structure-management-actions">
+        <label>当前大纲<select aria-label="结构工作区" id="structureWorkspace"></select></label>
+        <p class="structure-origin-summary" hidden></p>
+        <button data-structure-action="idea">使用前序构思</button><button data-structure-action="import">更换论文来源</button>
+        <button data-structure-action="text">手工编辑文本大纲</button><button data-structure-action="formal">查看正式章节</button>
+        <div class="structure-manage-active" hidden><button data-structure-action="save">立即保存</button><button data-structure-action="history">版本历史</button><button data-structure-action="reload">重新载入</button>
+        <button data-structure-action="proposal">同步到正式章节</button><label class="structure-replace-label"><input id="structureReplace" type="checkbox">同步时替换现有正式章节</label></div>
+      </div></details>
+    </div>
     <p class="structure-status" role="status"></p>
     <div class="structure-import" hidden>
       <div class="structure-imported" hidden><label>已导入的论文<select id="structureImportedManuscript"></select></label><button data-structure-action="use-imported">使用已导入原稿</button></div>
-      <label>论文名称<input id="structureImportTitle" value="导入论文"></label><label>选择论文文件<input id="structureImportFile" type="file" accept=".pdf,.txt,.md,.tex,.markdown,.html"></label><label>公开论文地址<input id="structureImportUrl" type="url" placeholder="https://…"></label><button data-structure-action="read-url">读取公开论文</button><label>论文文本<textarea id="structureImportText" rows="8" placeholder="粘贴已有论文，或选择PDF、文本、Markdown、LaTeX 文件"></textarea></label><button data-structure-action="import-submit">导入并查看结构</button></div>
+      <div class="structure-new-source"><label>论文名称<input id="structureImportTitle" value="导入论文"></label><label>选择论文文件<input id="structureImportFile" type="file" accept=".pdf,.txt,.md,.tex,.markdown,.html"></label><label>公开论文地址<input id="structureImportUrl" type="url" placeholder="https://…"></label><button data-structure-action="read-url">读取公开论文</button><label>论文文本<textarea id="structureImportText" rows="8" placeholder="粘贴已有论文，或选择PDF、文本、Markdown、LaTeX 文件"></textarea></label><button data-structure-action="import-submit">导入并查看结构</button></div></div>
     <section class="structure-active" hidden>
-      <div class="structure-context-row"><p class="structure-origin-summary"></p><button data-structure-action="preview">AI 调整结构</button><button data-structure-action="stop" hidden>停止生成</button><button data-structure-action="accept-draft" hidden>接受结构草稿</button><button class="primary" data-structure-action="proposal">审阅并采用大纲</button></div>
-      <p class="structure-innovation-refs" hidden></p>
-      <details class="structure-generate"><summary>本轮结构要求与采用选项</summary><label class="structure-replace-label"><input id="structureReplace" type="checkbox">采用时替换现有章节</label><label>补充构思或调整方向<textarea id="structureInstruction" rows="2" placeholder="例如突出创新点，为每章安排证据与验证计划"></textarea></label></details>
-      <details class="structure-preview" hidden open><summary>确认生成范围</summary><p></p><label><input id="structureConsent" type="checkbox">确认接收方、来源范围与预算</label><button data-structure-action="run">开始生成</button></details>
+      <details class="structure-module-inputs" hidden><summary>查看草稿使用的模块与版本</summary><ul></ul></details>
       <section class="structure-native" aria-label="论文结构编辑"></section>
       <section class="structure-history" hidden></section>
     </section>
     <dialog class="structure-apply-dialog"><h3>审阅章节变更</h3><div class="structure-apply-rows"></div><pre></pre><label><input class="structure-revise" type="checkbox">接受修订已确认阶段并将相关阶段恢复待审</label><div><button data-structure-action="apply">应用所选章节与目标</button><button data-structure-action="close-apply">保留待审</button></div></dialog>`;
   host.replaceChildren(shell);
   const $ = selector => shell.querySelector(selector);
-  let pid = '', wid = '', draftId = '', current, draft, generation, preview, payload, action, session, epoch = 0;
-  const editor = new StructureEditor($('.structure-native'), {onStatus: message => status(message), onAssist: target => { void previewGeneration(target).catch(error => status(error.message)); }});
+  let pid = '', wid = '', draftId = '', current, draft, action, session, epoch = 0, loaded = false, imports = [];
+  const editor = new StructureEditor($('.structure-native'), {onStatus: message => status(message)});
   let importSource = {pages: [], status: 'complete', warnings: [], locator: ''};
-  const status = message => { $('.structure-status').textContent = message; };
+  const status = message => {
+    $('.structure-status').textContent = message;
+    $('[data-structure-action="resolve"]').hidden = !session?.conflicted;
+  };
   const base = (project = pid, workspace = wid) => `/api/projects/${encodeURIComponent(project)}/structure-workspaces${workspace ? '/' + encodeURIComponent(workspace) : ''}`;
   const isCurrent = token => token === epoch && pp.current?.project?.id === pid;
   async function api(path, body, method = 'POST') {
     const response = await fetch(path, {method, headers: {'Content-Type': 'application/json'}, ...(body === undefined ? {} : {body: JSON.stringify(body)})});
     const data = await response.json();
-    if (!response.ok) { const error = new Error(data.detail?.message || JSON.stringify(data.detail || data)); error.status = response.status; throw error; }
+    if (!response.ok) { const error = new Error(data.detail?.message || JSON.stringify(data.detail || data)); error.status = response.status; error.code = data.detail?.code; throw error; }
     return data;
   }
   const workspace = () => session?.workspace;
@@ -49,6 +60,7 @@ import {StructureEditor} from './structure/editor.js?v=20261123-chapter-map-v2';
   }
   async function resolveChanges() {
     const active = session;
+    if (!active) return;
     const compared = await active.compare();
     if (session !== active) return;
     const dialog = document.createElement('dialog'); dialog.className = 'structure-apply-dialog';
@@ -76,51 +88,101 @@ import {StructureEditor} from './structure/editor.js?v=20261123-chapter-map-v2';
       onStatus: message => { if (isCurrent(token)) status(message); }});
     await next.load();
     if (!isCurrent(token)) { next.close(); return; }
+    if (selectedDraft && !['partial', 'ready'].includes(next.record.state)) {
+      next.close();
+      await open(workspaceId);
+      status('这份草稿已处理，当前显示工作大纲。');
+      return;
+    }
     session = next; wid = workspaceId; draftId = selectedDraft; current = next.current; draft = selectedDraft ? next.record : null;
     pp.structureWorkspaceId = wid;
     $('#structureWorkspace').value = wid;
     localStorage.setItem('paperpilot.structure.' + pid, wid);
     $('.structure-active').hidden = false; $('.structure-native').hidden = false;
+    $('.structure-manage-active').hidden = false;
+    $('.structure-origin-summary').hidden = false;
     $('.structure-origin-summary').textContent = `${current.host.entry_mode === 'idea_from_stage01' ? '承接研究构思' : '导入论文'} · ${workspace().source.segments.length} 个来源片段${draft ? ' · 生成草稿待审' : ''}`;
-    const sourceLinks = $('.structure-innovation-refs');
-    const refs = draft?.innovation_refs || [];
-    sourceLinks.hidden = !refs.length;
-    sourceLinks.replaceChildren();
-    if (refs.length) sourceLinks.append(document.createTextNode(draft.innovation_review_required ? '创新点已更新，建议复核。 ' : '结构草稿引用：'));
-    for (const ref of refs) {
-      const anchor = document.createElement('a');
-      anchor.href = '/innovations?' + new URLSearchParams({project: pid, point: ref.point_id, version: ref.version});
-      anchor.textContent = (ref.role === 'primary' ? '主创新' : '副创新') + ' v' + ref.version;
-      sourceLinks.append(anchor, document.createTextNode(' '));
+    const sourceDetails = $('.structure-module-inputs');
+    const used = draft?.module_inputs || [];
+    sourceDetails.hidden = !used.length;
+    const sources = sourceDetails.querySelector('ul');
+    sources.replaceChildren();
+    for (const module of used) {
+      const line = document.createElement('li');
+      line.append(document.createTextNode(module.label + ' · '));
+      for (const [index, ref] of module.references.entries()) {
+        if (index) line.append(document.createTextNode('，'));
+        const node = document.createElement(ref.url ? 'a' : 'span');
+        if (ref.url) node.href = ref.url;
+        const id = ref.id || Object.entries(ref).find(([key]) => key.endsWith('_id'))?.[1];
+        node.textContent = [ref.label || id, 'v' + ref.version].filter(Boolean).join(' ');
+        line.append(node);
+      }
+      sources.append(line);
     }
-    $('[data-structure-action="accept-draft"]').hidden = !draftId;
-    status(next.dirty ? '已恢复本机修改，请核对后保存。' : current.host.context_changed ? '前序构思已更新，可重新承接创意生成大纲。' : '选择章节编辑目标，选择脉络节点核对来源。');
+    $('.structure-review').hidden = !draftId;
+    $('[data-structure-action="accept-draft"]').hidden = false;
+    $('[data-structure-action="accept-draft"]').disabled = Boolean(draft?.module_review_required);
+    $('.structure-review strong').textContent = draft?.state === 'partial' ? 'AI 草稿有待补充内容' : 'AI 草稿待审';
+    let focusSection = '';
+    if (draft) {
+      const before = new Map(current.workspace.paper_outline.map(section => [section.section_id, section]));
+      const after = new Map(workspace().paper_outline.map(section => [section.section_id, section]));
+      const amended = [...after.values()].filter(section => {
+        const prior = before.get(section.section_id);
+        return prior && ['title', 'purpose', 'scope', 'position', 'parent_id'].some(field => prior[field] !== section[field]);
+      });
+      const added = [...after.values()].filter(section => !before.has(section.section_id));
+      const removed = [...before.values()].filter(section => !after.has(section.section_id));
+      const summary = [amended.length && `调整 ${amended.length} 节`, added.length && `新增 ${added.length} 节`, removed.length && `移除 ${removed.length} 节`].filter(Boolean);
+      $('.structure-review p').textContent = draft.review_reason || (summary.length ? summary.join('，') : '可在图谱中核对论点与来源。');
+      const details = $('.structure-review details');
+      details.hidden = !summary.length; details.open = false;
+      const list = details.querySelector('ul');
+      list.replaceChildren();
+      for (const [name, sections] of [['调整', amended], ['新增', added], ['移除', removed]]) {
+        for (const section of sections) {
+          const item = document.createElement('li');
+          const prior = before.get(section.section_id);
+          item.textContent = name + ' ' + (name === '调整' && prior.title !== section.title ? `${prior.title} → ${section.title}` : section.title);
+          list.append(item);
+        }
+      }
+      focusSection = (amended[0] || added[0])?.section_id || '';
+    }
+    const url = new URL(location.href);
+    if (draftId) { url.searchParams.set('structure', wid); url.searchParams.set('draft', draftId); }
+    else if (url.searchParams.has('draft')) { url.searchParams.delete('draft'); url.searchParams.set('structure', wid); }
+    if (url.href !== location.href) history.replaceState(null, '', url);
+    status(next.dirty ? '已恢复本机修改。' : current.host.context_changed ? '前序构思已更新，可在大纲管理中使用最新构思。' : '');
     editor.setSession(next);
-    const pendingRun = localStorage.getItem(`paperpilot.structure.run.${pid}.${wid}`);
-    if (pendingRun) { generation = {id: pendingRun}; void poll(token, targetPid, workspaceId, pendingRun); }
+    if (focusSection) editor.openSection(focusSection);
   }
   function resetTransient() {
-    action = null; preview = null; payload = null; generation = null;
+    action = null;
     $('.structure-apply-dialog').close();
     $('.structure-history').hidden = true; $('.structure-history').replaceChildren();
-    $('.structure-preview').hidden = true;
-    $('[data-structure-action="stop"]').hidden = true;
+    $('.structure-review').hidden = true;
   }
   async function refresh(preferredWorkspace = '') {
     const project = pp.current?.project;
     if (!project) return;
-    session?.close(); session = null; $('.structure-active').hidden = true;
+    session?.close(); session = null; loaded = false; imports = []; $('.structure-active').hidden = true;
+    $('.structure-manage-active').hidden = true; $('.structure-origin-summary').hidden = true;
     resetTransient();
     $('.structure-import').hidden = true;
     $('#structureImportText').value = ''; $('#structureImportUrl').value = ''; $('#structureImportFile').value = '';
     importSource = {pages: [], status: 'complete', warnings: [], locator: ''};
-    pid = project.id; wid = ''; draftId = ''; current = null; draft = null; preview = null; generation = null;
+    pid = project.id; wid = ''; draftId = ''; current = null; draft = null; status('');
     const token = ++epoch;
     const result = await api(base(pid, ''), undefined, 'GET');
     if (!isCurrent(token)) return;
-    const imports = result.imported_manuscripts || [];
+    imports = result.imported_manuscripts || [];
     $('.structure-imported').hidden = !imports.length;
-    $('#structureImportedManuscript').replaceChildren(...imports.map(item => new Option(item.name, item.id)));
+    const imported = $('#structureImportedManuscript');
+    imported.replaceChildren(new Option('请选择原稿', ''), ...imports.map(item => new Option(item.name, item.id)));
+    if (imports.length === 1) imported.value = imports[0].id;
+    $('[data-structure-action="use-imported"]').disabled = !imported.value;
     const select = $('#structureWorkspace'); select.replaceChildren();
     const empty = document.createElement('option'); empty.value = ''; empty.textContent = '选择工作区'; select.append(empty);
     for (const item of result.workspaces) { const option = document.createElement('option'); option.value = item.id; option.textContent = `${item.title} · v${item.revision}`; select.append(option); }
@@ -129,7 +191,8 @@ import {StructureEditor} from './structure/editor.js?v=20261123-chapter-map-v2';
     const remembered = localStorage.getItem('paperpilot.structure.' + pid);
     const choice = result.workspaces.find(w => w.id === requested || (!requested && w.id === remembered)) || result.workspaces[0];
     if (choice) await open(choice.id, !preferredWorkspace && choice.id === requested ? params.get('draft') || '' : '');
-    else { $('.structure-active').hidden = true; status('从前一步创意讨论开始搭建，或导入一篇已有论文。'); }
+    else status('还没有大纲。可以先和 Agent 讨论，再生成草稿。');
+    if (pp.current?.project?.id === project.id) loaded = true;
   }
   async function create(mode) {
     const token = epoch, targetPid = pid;
@@ -142,42 +205,31 @@ import {StructureEditor} from './structure/editor.js?v=20261123-chapter-map-v2';
     localStorage.setItem('paperpilot.structure.' + pid, result.workspace.id);
     $('.structure-import').hidden = true;
     await refresh(result.workspace.id);
-    if (pp.current?.project?.id !== targetPid || session?.workspaceId !== result.workspace.id) return;
-    if (mode === 'idea_from_stage01' && current.workspace.source.segments.length === 0) status('前一步尚无已保存构思。可先在论文助手讨论研究问题，再承接创意；也可在画布手动搭建。');
-    else await previewGeneration();
+    if (pp.current?.project?.id === targetPid && session?.workspaceId === result.workspace.id && mode === 'idea_from_stage01') document.querySelector('#agentInput')?.focus();
   }
-  async function previewGeneration(target = null) {
-    const active = session;
-    if (!active) return;
-    const token = epoch, targetPid = pid, targetWid = wid, targetDraft = draftId;
-    const instruction = target ? `补充选中${target.kind} ${target.id}的空白内容与来源，保护已有人工字段。` : $('#structureInstruction').value.trim() || (current.host.entry_mode === 'idea_from_stage01' ? '承接完整论文idea构思，主动搭建章节大纲、章节目标与论证主线，并用Traceify保存可编辑结构。' : '按Traceify skill抽取这篇论文的章节、论点、证据、关系、模块与依据链，并保存完整结构。');
-    await saveSections();
-    if (!isCurrent(token) || session !== active) return;
-    let cid = document.querySelector('#agentConversation')?.value;
-    if (!cid) cid = (await api(`/api/projects/${targetPid}/agent/conversations`, {title: '论文结构讨论'})).id;
-    if (!isCurrent(token) || session !== active) return;
-    const request = {conversation_id: cid, stage_id: 'STAGE-02', instruction, structure_workspace_id: targetWid, structure_draft_id: targetDraft, structure_target: target, context_snapshot: {project_id: targetPid}};
-    const result = await api(`${base(targetPid, targetWid)}/generation/preview`, request);
-    if (!isCurrent(token) || wid !== targetWid) return;
-    payload = request; preview = result;
-    $('.structure-preview').hidden = false;
-    $('.structure-preview p').textContent = `${result.provider?.model || '尚未配置模型'} 将读取当前构思或导入原文。最多 ${result.limits.model_calls} 次模型调用，${result.limits.tokens} tokens。${result.provider_error || ''}`;
-    $('#structureConsent').checked = !result.authorization_required;
-    status(result.generation_allowed ? '请核对模型、来源范围和预算后开始生成。' : result.provider_error || '请先在论文设置中配置并测试模型。');
-  }
-  async function poll(token, targetPid, targetWid, runId) {
-    if (!isCurrent(token) || wid !== targetWid) return;
-    const result = await api(`${base(targetPid, targetWid)}/generations/${runId}`, undefined, 'GET');
-    if (!isCurrent(token) || wid !== targetWid) return;
-    const running = ['queued', 'running'].includes(result.run.status);
-    $('[data-structure-action="stop"]').hidden = !running;
-    if (running) { status(`AI 正在组织论文结构 · ${result.run.status} · 已用 ${result.run.tokens_used || 0} tokens，已完成部分持续保留`); setTimeout(() => { void poll(token, targetPid, targetWid, runId).catch(error => status(error.message)); }, 1200); }
-    else {
-      localStorage.removeItem(`paperpilot.structure.run.${targetPid}.${targetWid}`);
-      if (result.drafts.length) { const did = result.drafts[0].id; await open(targetWid, did); status(`运行 ${result.run.status} · ${draft.state === 'ready' ? '完整草稿待审' : '部分草稿已保留'} · 已覆盖 ${draft.workspace.coverage?.length || 0}/${current.workspace.source.segments.length} 个片段 · ${draft.errors.length} 项待修正，可手动编辑或继续生成。`); }
-      else status(`运行 ${result.run.status} · ${result.run.blocked_reason || result.run.error_code || '本轮返回说明，尚无已保存结构草稿。可继续讨论或缩小输入范围。'}`);
+  pp.outlineAgentContext = () => session ? {stage_id: 'STAGE-02', structure_workspace_id: wid, structure_draft_id: draftId} : {};
+  pp.prepareOutlineAgentContext = async mode => {
+    if (!loaded || pp.current?.project?.id !== pid) throw new Error('大纲正在载入，请稍后发送。输入已保留。');
+    if (mode === 'discussion') return;
+    const project = pid;
+    if (!session) {
+      if (imports.length > 1) {
+        $('.structure-import').hidden = false;
+        $('.structure-new-source').hidden = true;
+        pp.closeOutlineAgentOverlay?.();
+        status('请选择要用于生成草稿的原稿。');
+        $('#structureImportedManuscript').focus();
+        throw new Error('这篇论文有多个已导入版本。请选择要调整的原稿，输入已保留。');
+      }
+      if (imports.length === 1) {
+        const token = epoch;
+        const result = await api(`${base(project, '')}/from-manuscript/${encodeURIComponent(imports[0].id)}`, {});
+        if (isCurrent(token)) await refresh(result.workspace.id);
+      } else await create('idea_from_stage01');
     }
-  }
+    if (pid !== project || !session) throw new Error('大纲已切换，请核对后再次发送。');
+    await saveSections();
+  };
   shell.addEventListener('click', async event => {
     const task = event.target.closest('[data-structure-action]')?.dataset.structureAction;
     if (!task) return;
@@ -186,7 +238,12 @@ import {StructureEditor} from './structure/editor.js?v=20261123-chapter-map-v2';
       if (task === 'save') await saveSections();
       if (task === 'resolve') await resolveChanges();
       if (task === 'idea') await create('idea_from_stage01');
-      if (task === 'import') $('.structure-import').hidden = !$('.structure-import').hidden;
+      if (task === 'text' || task === 'formal') pp.openWorkspace?.('outline/' + task);
+      if (task === 'import') {
+        const form = $('.structure-import'), extra = $('.structure-new-source');
+        form.hidden = !form.hidden && !extra.hidden;
+        extra.hidden = false;
+      }
       if (task === 'use-imported') {
         const batch = $('#structureImportedManuscript').value;
         if (!batch) return;
@@ -196,7 +253,7 @@ import {StructureEditor} from './structure/editor.js?v=20261123-chapter-map-v2';
           const result = await api(`${base(targetPid, '')}/from-manuscript/${encodeURIComponent(batch)}`, {});
           if (isCurrent(token)) await refresh(result.workspace.id);
         } finally {
-          button.disabled = false;
+          button.disabled = !$('#structureImportedManuscript').value;
         }
       }
       if (task === 'import-submit') await create('paper_import');
@@ -207,23 +264,18 @@ import {StructureEditor} from './structure/editor.js?v=20261123-chapter-map-v2';
         if (!isCurrent(token)) return;
         importSource = result; $('#structureImportText').value = result.content; status('来源已读取，请核对正文及提取范围后导入。');
       }
-      if (task === 'preview') await previewGeneration();
-      if (task === 'run') {
-        if (!preview?.generation_allowed || !$('#structureConsent').checked) throw new Error('请核对预览并确认发送范围与预算。');
-        const targetPid = pid, targetWid = wid, token = epoch;
-        const result = await api(`${base(targetPid, targetWid)}/generations`, {...payload, request_id: uid(), preview_fingerprint: preview.preview_fingerprint, consent_to_send: true, possible_cost_confirmed: true});
-        if (!isCurrent(token)) return;
-        generation = result; $('.structure-preview').hidden = true;
-        localStorage.setItem(`paperpilot.structure.run.${pid}.${wid}`, result.id); await poll(token, targetPid, targetWid, result.id);
-      }
-      if (task === 'stop' && generation) { await api(`${base()}/generations/${generation.id}/cancel`, {request_id: uid()}); if (isCurrent(token)) status('已请求停止，部分结果保留。'); }
       if (task === 'reload') await open(wid, draftId);
+      if (task === 'close-draft') {
+        await saveSections();
+        if (isCurrent(token)) await open(targetWid);
+      }
       if (task === 'accept-draft') {
         await saveSections();
         if (!isCurrent(token) || session !== active) return;
         await api(`${active.path}/accept`, {request_id: uid(), expected_workspace_revision: active.current.version, source_hash: active.current.workspace.source.content_hash});
         if (!isCurrent(token) || session !== active) return;
         await open(targetWid);
+        status('已采用 AI 草稿到当前大纲。');
       }
       if (task === 'proposal') {
         await saveSections();
@@ -270,9 +322,16 @@ import {StructureEditor} from './structure/editor.js?v=20261123-chapter-map-v2';
           }; list.append(button);
         }
       }
-    } catch (error) { if (isCurrent(token)) status(error.message); }
+    } catch (error) {
+      if (!isCurrent(token)) return;
+      if (task === 'accept-draft' && error.code === 'workspace_stale') {
+        $('[data-structure-action="accept-draft"]').hidden = true;
+        status('工作大纲已有新版本。返回当前大纲后，可请 AI 基于新版本再调整。');
+      } else status(error.message);
+    }
   });
   $('#structureWorkspace').onchange = () => { if ($('#structureWorkspace').value) void open($('#structureWorkspace').value).catch(error => status(error.message)); };
+  $('#structureImportedManuscript').onchange = event => { $('[data-structure-action="use-imported"]').disabled = !event.target.value; };
   $('#structureImportFile').onchange = async () => {
     const file = $('#structureImportFile').files[0];
     if (!file) return;
@@ -295,15 +354,28 @@ import {StructureEditor} from './structure/editor.js?v=20261123-chapter-map-v2';
   window.addEventListener('pagehide', () => session?.close());
   if (pp.current?.project) loadProject();
   pp.agentCards?.register('structure_preview', card => {
-    const article = document.createElement('article'), title = document.createElement('h4'), text = document.createElement('p'), button = document.createElement('button');
-    title.textContent = card.title; text.textContent = card.summary; button.textContent = '打开可编辑结构草稿';
-    button.onclick = () => {
+    const article = document.createElement('article'), title = document.createElement('h4'), button = document.createElement('button');
+    article.className = 'agent-card';
+    title.textContent = '大纲草稿'; button.textContent = '查看大纲草稿';
+    button.onclick = async () => {
       if (card.project_id !== pp.current?.project?.id) { status('请返回该草稿所属论文。'); return; }
+      if (pp.standaloneOutline) {
+        button.disabled = true;
+        try {
+          await saveSections();
+          if (card.project_id !== pp.current?.project?.id) return;
+          pp.openWorkspace?.('outline/nodes');
+          await open(card.workspace_id, card.draft_id);
+          $('[data-structure-action="accept-draft"]').focus();
+        } catch (error) { status(error.message); }
+        finally { button.disabled = false; }
+        return;
+      }
       const url = new URL(pp.paperWorkspaceUrl('/outline', 'outline/nodes'), location.origin);
       url.searchParams.set('structure', card.workspace_id);
       if (card.draft_id) url.searchParams.set('draft', card.draft_id);
       location.assign(url);
     };
-    article.append(title, text, button); return article;
+    article.append(title, button); return article;
   });
 })();

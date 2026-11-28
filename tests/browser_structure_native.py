@@ -56,6 +56,14 @@ def main():
 
         page = context.new_page()
         page.on('pageerror', lambda error: report['errors'].append(str(error)))
+        def manage(action):
+            menu = page.locator(".structure-management")
+            if not menu.evaluate("(e) => e.open"):
+                menu.locator("summary").click()
+            page.locator(f'[data-structure-action="{action}"]').click()
+            if action != 'proposal' and menu.is_visible() and menu.evaluate("(e) => e.open"):
+                menu.locator("summary").click()
+
         page.goto(f'{url}/outline?project={pid}#outline/nodes')
         expect(page.locator('.structure-native')).to_be_visible()
         assert page.locator('#outline iframe').count() == 0
@@ -86,7 +94,7 @@ def main():
         page.get_by_label('章节写作目标', exact=True).fill('原生界面修改的章节目标')
         page.locator('[data-node="node-0"]').click()
         page.get_by_label('节点或关系名称', exact=True).fill('作者修改的研究问题')
-        page.locator('[data-structure-action="save"]').click()
+        manage("save")
         expect(page.locator('.structure-status')).to_contain_text('已保存')
         saved = api(path, method='GET')
         assert saved['workspace']['paper_outline'][0]['purpose'] == '原生界面修改的章节目标'
@@ -101,7 +109,7 @@ def main():
         page.get_by_role('button', name='内容与目标', exact=True).click()
         expect(page.locator('.structure-suggestion')).to_have_count(1)
         page.locator('.structure-suggestion').get_by_role('button', name='接受', exact=True).click()
-        page.locator('[data-structure-action="save"]').click()
+        manage("save")
         expect(page.locator('.structure-status')).to_contain_text('已保存')
         saved = api(path, method='GET')
         assert saved['workspace']['pending_suggestions'][0]['status'] == 'accepted'
@@ -112,7 +120,7 @@ def main():
         page.reload()
         page.wait_for_load_state('networkidle')
         expect(page.get_by_label('章节写作目标', exact=True)).to_have_value('刷新恢复的未保存章节目标')
-        page.locator('[data-structure-action="save"]').click()
+        manage("save")
         expect(page.locator('.structure-status')).to_contain_text('已保存')
         page.get_by_role('button', name='完整图谱', exact=True).click()
         report['checks'].append('one local recovery journal restores unsaved chapter edits after reload')
@@ -125,7 +133,7 @@ def main():
         page.mouse.down()
         page.mouse.move(box['x'] + box['width'] / 2 + 42, box['y'] + box['height'] / 2 + 28, steps=8)
         page.mouse.up()
-        page.locator('[data-structure-action="save"]').click()
+        manage("save")
         expect(page.locator('.structure-status')).to_contain_text('已保存')
         after = api(path, method='GET')
         assert after['version'] == before['version']
@@ -148,7 +156,7 @@ def main():
         expect(page.locator('[data-edge]')).to_have_count(2)
         page.get_by_role('button', name='重做结构编辑', exact=True).click()
         expect(page.locator('[data-edge]')).to_have_count(3)
-        page.locator('[data-structure-action="save"]').click()
+        manage("save")
         expect(page.locator('.structure-status')).to_contain_text('已保存')
         new_node.focus()
         new_node.press('Enter')
@@ -162,15 +170,16 @@ def main():
             'commands': [{'op': 'replace_graph', 'workspace': remote['workspace']}]}, 'PUT')
         page.locator('[data-section="introduction"]').click()
         page.get_by_label('章节写作目标', exact=True).fill('作者选择保留的章节目标')
-        page.locator('[data-structure-action="save"]').click()
+        manage("save")
         expect(page.locator('.structure-status')).to_contain_text('比较版本')
+        page.screenshot(path=str(output / 'outline-manual-conflict.png'), full_page=True)
         page.locator('[data-structure-action="resolve"]').click()
         page.get_by_role('button', name='保存合并结果', exact=True).click()
         expect(page.locator('.structure-status')).to_contain_text('已保存')
         assert api(path, method='GET')['workspace']['paper_outline'][0]['purpose'] == '作者选择保留的章节目标'
         report['checks'].append('native conflict dialog explicitly resolves concurrent chapter edits')
 
-        page.locator('[data-structure-action="proposal"]').click()
+        manage("proposal")
         expect(page.locator('.structure-apply-dialog[open]')).to_be_visible()
         page.once('dialog', lambda dialog: dialog.accept())
         page.get_by_role('button', name='应用所选章节与目标', exact=True).click()
@@ -201,6 +210,109 @@ def main():
         report['checks'].append('opening the native tab after the formal chapter tab fits the visible canvas')
         page.set_viewport_size({'width': 1600, 'height': 1100})
         page.screenshot(path=str(output / 'native-editor.png'), full_page=True)
+        chat = page.locator('#workspaceAssistant')
+        page.get_by_role('button', name='大纲对话', exact=True).click()
+        expect(chat.get_by_role('heading', name='大纲对话')).to_be_visible()
+        expect(chat.get_by_text('对话列表', exact=True)).to_be_visible()
+        assert page.locator('#outline #agentChat').count() == 0
+        expect(page.get_by_role('button', name='立即保存')).to_be_hidden()
+        task = '一起讨论引言的写作目标，怎样明确研究问题与实验边界？'
+        before_discussion = api(path, method='GET')
+        chat.locator('#agentInput').fill(task)
+        chat.locator('#agentSend').click()
+        approve = chat.get_by_role('button', name='同意并发送', exact=True)
+        expect(approve).to_be_visible()
+        expect(chat.locator('#agentInput')).to_have_value(task)
+        approve.click()
+        expect(chat.get_by_text('讨论建议：', exact=False)).to_be_visible(timeout=45000)
+        agent = f'/api/projects/{pid}/agent'
+        outline_cid = next(item['id'] for item in api(agent + '/workspace', method='GET')['children'] if item['module_key'] == 'outline')
+        messages = api(f'{agent}/conversations/{outline_cid}/messages?tail=true', method='GET')['messages']
+        run = api(f'{agent}/runs/{messages[-1]["run_id"]}', method='GET')
+        assert any(event['kind'] == 'runtime_selected' and event['payload']['engine'] == 'redmaple-paperpilot-1' for event in run['events'])
+        assert any(event['payload'].get('tool') == 'traceify_context' and event['payload']['ok'] for event in run['events'])
+        assert not any(event['payload'].get('tool') == 'traceify_record_result' for event in run['events'])
+        assert not messages[-1]['cards']
+        assert api(path, method='GET')['version'] == before_discussion['version']
+        record = chat.locator('.agent-turn-record').first
+        record.locator('summary').click()
+        expect(record).to_contain_text('读取当前大纲')
+        report['checks'].append('default discussion uses Redmaple read tools and shows the persisted interaction record without producing a draft')
+
+        chat.get_by_role('button', name='生成草稿', exact=True).click()
+        card = chat.get_by_role('button', name='查看大纲草稿')
+        expect(card).to_be_visible(timeout=45000)
+        messages = api(f'{agent}/conversations/{outline_cid}/messages?tail=true', method='GET')['messages']
+        run = api(f'{agent}/runs/{messages[-1]["run_id"]}', method='GET')
+        assert {'traceify_context', 'traceify_record_result'} <= {
+            event['payload']['tool'] for event in run['events'] if event['kind'] == 'tool_completed' and event['payload']['ok']
+        }
+        report['checks'].append('the explicit draft action turns the discussion into a candidate through the existing tools')
+        before_adopt = api(path, method='GET')
+        card.click()
+        expect(page.get_by_text('AI 草稿待审', exact=True)).to_be_visible()
+        expect(page.get_by_text('调整 1 节', exact=True)).to_be_visible()
+        expect(page.get_by_label('章节写作目标', exact=True)).to_have_value('先讲清研究问题，再介绍实验边界。')
+        assert api(path, method='GET')['version'] == before_adopt['version']
+        page.screenshot(path=str(output / 'outline-ai-draft.png'), full_page=True)
+        page.get_by_role('button', name='采用到大纲', exact=True).click()
+        expect(page.locator('.structure-status')).to_contain_text('已采用')
+        after_adopt = api(path, method='GET')
+        assert after_adopt['workspace']['paper_outline'][0]['purpose'] == '先讲清研究问题，再介绍实验边界。'
+        assert after_adopt['workspace']['paper_outline'][1] == before_adopt['workspace']['paper_outline'][1]
+        report['checks'].append('an explicit review adopts the change and keeps the unrelated section')
+
+        chat.locator('#agentInput').fill('再调整一次引言的写作目标。')
+        chat.get_by_role('button', name='生成草稿', exact=True).click()
+        expect(card).to_have_count(2, timeout=45000)
+        card.last.click()
+        expect(page.get_by_text('AI 草稿待审', exact=True)).to_be_visible()
+        remote_workspace = api(path, method='GET')
+        remote_workspace['workspace']['paper_outline'][1]['purpose'] = '作者在另一个页面更新了方法目标。'
+        api(path, {'request_id': 'late-author-change', 'expected_workspace_revision': remote_workspace['version'],
+                   'source_hash': remote_workspace['workspace']['source']['content_hash'],
+                   'commands': [{'op': 'replace_graph', 'workspace': remote_workspace['workspace']}]}, 'PUT')
+        page.get_by_role('button', name='采用到大纲', exact=True).click()
+        expect(page.locator('.structure-status')).to_contain_text('版本')
+        assert api(path, method='GET')['workspace']['paper_outline'][1]['purpose'] == '作者在另一个页面更新了方法目标。'
+        page.screenshot(path=str(output / 'outline-stale-draft.png'), full_page=True)
+        page.get_by_role('button', name='返回当前大纲').click()
+        expect(page.locator('.structure-review')).to_be_hidden()
+        report['checks'].append('stale candidate adoption leaves the later author version intact')
+
+        chat.get_by_role('button', name='新建对话', exact=True).click()
+        page.get_by_role('textbox', name='专题名称').fill('方法章节专题')
+        page.get_by_role('button', name='创建对话', exact=True).click()
+        topic = chat.locator('.outline-chat-list').get_by_role('button', name='方法章节专题')
+        expect(topic).to_have_attribute('aria-pressed', 'true')
+        expect(chat.locator('#agentThread .agent-msg')).to_have_count(0)
+        expect(chat.locator('#agentSend')).to_be_enabled()
+        chat.locator('#agentInput').fill('我想先记录新的讨论问题')
+        chat.locator('.outline-chat-list').get_by_role('button', name='章节大纲', exact=True).click()
+        expect(chat.get_by_text('讨论建议：', exact=False)).to_be_visible()
+        topic.click()
+        expect(chat.locator('#agentInput')).to_have_value('我想先记录新的讨论问题')
+        page.reload()
+        expect(topic).to_have_attribute('aria-pressed', 'true')
+        expect(chat.locator('#agentInput')).to_have_value('我想先记录新的讨论问题')
+        report['checks'].append('new outline topics persist in the sidebar and keep independent messages and typed input across switches and reload')
+
+        other = api('/api/projects', {'name': '来源选择界面验证'})['project']['id']
+        page.route(f'{url}/api/projects/{other}/structure-workspaces', lambda route: route.fulfill(json={
+            'workspaces': [], 'imported_manuscripts': [{'id': 'fixture-a', 'name': '原稿 A'}, {'id': 'fixture-b', 'name': '原稿 B'}],
+        }))
+        page.goto(f'{url}/outline?project={other}#outline/nodes')
+        expect(page.locator('.structure-status')).to_contain_text('还没有大纲')
+        expect(chat.locator('#agentSend')).to_be_enabled()
+        chat.locator('#agentInput').fill(task)
+        chat.get_by_role('button', name='生成草稿', exact=True).click()
+        expect(chat.locator('#agentRunStatus')).to_contain_text('请选择要调整的原稿')
+        expect(chat.locator('#agentInput')).to_have_value(task)
+        expect(page.get_by_role('button', name='使用已导入原稿')).to_be_visible()
+        expect(page.get_by_role('button', name='使用已导入原稿')).to_be_disabled()
+        expect(page.locator('#structureImportFile')).to_be_hidden()
+        page.screenshot(path=str(output / 'outline-source-choice.png'), full_page=True)
+        report['checks'].append('two simulated import sources request a choice and keep the submitted text without sending')
         assert not report['errors'], report['errors']
         report.update(passed=True, project_id=pid, workspace_id=workspace['id'])
         browser.close()

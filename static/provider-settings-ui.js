@@ -9,6 +9,31 @@
   let profile=null,profiles=[],versions=[],tests=[],baseVersion=0,busy=false,pid='',bindingSignature='',dirty=false,modelDrafts=new Map(),activeModel='',impact=[],lastPoll=0;
   const message=e=>{try{return JSON.parse(e.message).detail?.message||e.message;}catch{return e.message;}};
   function guide(text,error=false){$('#providerGuidance').textContent=text;$('#providerGuidance').dataset.error=String(error);}
+  async function loadAudit() {
+    const project=pp.current?.project?.id;
+    if (!project) return;
+    try {
+      const rows=await pp.api(`/api/projects/${project}/ai-audit`);
+      if (project!==pp.current?.project?.id) return;
+      const host=$('#providerAuditRows'); host.replaceChildren();
+      if (!rows.length) host.textContent='本论文暂无调用记录。';
+      for (const row of rows) {
+        const detail=document.createElement('details'), summary=document.createElement('summary'), body=document.createElement('pre');
+        summary.textContent=[row.created_at,row.operation || row.purpose,row.model_id || row.model,row.status].filter(Boolean).join(' · ');
+        body.textContent=JSON.stringify(row,null,2); detail.append(summary,body); host.append(detail);
+      }
+    } catch (error) { if (project===pp.current?.project?.id) guide(message(error),true); }
+  }
+  $('#loadProviderAudit').onclick=loadAudit;
+  $('#clearProviderAudit').onclick=async()=>{
+    const project=pp.current?.project;
+    if (!project || !window.confirm(`清理「${project.name}」的全部模型调用审计记录？`)) return;
+    try {
+      await pp.api(`/api/projects/${project.id}/ai-audit`,{method:'DELETE'});
+      if (pp.current?.project?.id===project.id) await loadAudit();
+    } catch (error) {guide(message(error),true);}
+  };
+  document.addEventListener('paperpilot:project-changed',()=>$('#providerAuditRows').replaceChildren());
   function selectedVersion(){return versions.find(v=>v.config_revision===Number($('#providerVersion').value));}
   function controls(){
     $('#providerSettings').querySelectorAll('button').forEach(b=>b.disabled=busy);

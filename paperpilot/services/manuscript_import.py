@@ -14,6 +14,11 @@ from paperpilot.services.project_errors import ProjectServiceError
 from paperpilot.services.reference_library import normalize_title
 
 
+from paperpilot.services import agent_module_tasks
+
+MODULE_TASK = agent_module_tasks.ModuleTask("manuscript-import", "稿件片段拆分", "import")
+
+
 def initialize_schema(conn):
     conn.executescript('''
         CREATE TABLE IF NOT EXISTS manuscript_batches (
@@ -75,6 +80,13 @@ def batch(conn, batch_id):
     return dict(row)
 
 
+def adopted_manuscripts(conn, project_id):
+    return [dict(row) for row in conn.execute("""
+        SELECT id,name,revision FROM manuscript_batches b WHERE project_id=?
+        AND EXISTS (SELECT 1 FROM manuscript_applied WHERE batch_id=b.id AND module='manuscript')
+        ORDER BY updated_at DESC,id""", (project_id,))]
+
+
 def writable(conn, batch_id):
     row = batch(conn,batch_id)
     if row['status']=='cancelled':
@@ -82,6 +94,13 @@ def writable(conn, batch_id):
     if row['project_id']:
         agent_actions.require_writable(conn,row['project_id'])
     return row
+
+
+def check_run_scope(conn, project_id, scope):
+    batch_id = scope.get('batch')
+    row = writable(conn, batch_id)
+    if (row['project_id'] or batch_id) != project_id:
+        raise error(409, 'module_scope_changed', '导入批次的目标论文已变化。')
 
 
 def source_row(conn, batch_id, source_id, *, include_raw=False):
@@ -315,7 +334,7 @@ def _provider(conn,row):
     return provider_runtime.snapshot_for(conn,default['profile_id'],default['config_revision'],default['model_id'])
 
 
-def _model_scope(conn,batch_id,indices=None):
+def _model_scope(conn,batch_id,indices=None, *, for_recovery=False):
     row=writable(conn,batch_id)
     materials=sources(conn,batch_id)
     selected=primary(row,materials)
@@ -337,7 +356,8 @@ def _model_scope(conn,batch_id,indices=None):
         from paperpilot.services.provider_config import resolve_credentials
         if snapshot['auth_mode']=='temporary':
             raise error(409,'provider_temporary_unsupported','请选择已配置持久凭据的提供方或本地模型。')
-        resolve_credentials(conn,snapshot['profile_id'],snapshot['config_revision'])
+        if not for_recovery:
+            resolve_credentials(conn,snapshot['profile_id'],snapshot['config_revision'])
         output=min(2400,snapshot['model_limits'][snapshot['model']]['output_tokens'])
         for batch in selected_batches:
             provider_runtime.admit_tokens(snapshot,snapshot['model'],estimate_tokens(plan.SYSTEM_PROMPT+batch['payload'])+256,output)
@@ -371,11 +391,12 @@ def model_run(database,batch_id,request_id,fp,indices,call=None):
             if old:
                 if old['fingerprint']!=fp:
                     raise error(409,'idempotency_key_reused','请求编号已用于另一个预览。')
-                if old['status']=='running' and owner_state(dict(old))=='dead':
-                    conn.execute("UPDATE manuscript_analyses SET status='interrupted' WHERE batch_id=? AND request_id=?",(batch_id,request_id))
+                interrupted = old['status']=='interrupted' or (old['status']=='running' and owner_state(dict(old))=='dead')
+                if not interrupted:
                     return view(conn,batch_id)
-                return view(conn,batch_id)
             for active in conn.execute("SELECT * FROM manuscript_analyses WHERE batch_id=? AND status='running'",(batch_id,)).fetchall():
+                if old and active['request_id']==request_id:
+                    continue
                 if owner_state(dict(active))!='dead':
                     raise error(409,'manuscript_analysis_running','此批次还有模型任务在执行，请先查看任务状态。')
                 conn.execute("UPDATE manuscript_analyses SET status='interrupted' WHERE batch_id=? AND request_id=?",
@@ -385,9 +406,14 @@ def model_run(database,batch_id,request_id,fp,indices,call=None):
                 raise error(409,'manuscript_stale','来源、模型或发送范围已经改变，请重新查看预览。')
             if not checked['allowed']:
                 raise error(409,'manuscript_model_unavailable',checked['unavailable'] or '没有可发送的正文片段。')
-            conn.execute('''INSERT INTO manuscript_analyses(batch_id,request_id,fingerprint,input_fingerprint,status,owner_pid,owner_token,created_at)
-                VALUES(?,?,?,?,?,?,?,?)''',(batch_id,request_id,fp,checked['source_fingerprint'],'running',os.getpid(),birth_token(os.getpid()) or '',provider_runtime.stamp()))
-        result={'items':[],'outcomes':[]}
+            if old:
+                conn.execute("""UPDATE manuscript_analyses SET status='running',owner_pid=?,owner_token=? WHERE batch_id=? AND request_id=?""",
+                             (os.getpid(),birth_token(os.getpid()) or '',batch_id,request_id))
+            else:
+                conn.execute('''INSERT INTO manuscript_analyses(batch_id,request_id,fingerprint,input_fingerprint,status,owner_pid,owner_token,created_at)
+                    VALUES(?,?,?,?,?,?,?,?)''',(batch_id,request_id,fp,checked['source_fingerprint'],'running',os.getpid(),birth_token(os.getpid()) or '',provider_runtime.stamp()))
+        result=json.loads(old['result']) if old and old['result'] and json.loads(old['result']).get('outcomes') is not None else {'items':[],'outcomes':[]}
+        processed={item['index'] for item in result['outcomes']}
 
         def unchanged():
             try:
@@ -398,22 +424,25 @@ def model_run(database,batch_id,request_id,fp,indices,call=None):
 
         for selection in checked['selected']:
             index=selection['index']
+            if index in processed:
+                continue
             if not unchanged():
                 result['outcomes'].append({'index':index,'status':'stale','message':'来源或接收方已变更，余下片段未发送。'})
                 break
             try:
-                response=provider_runtime.execute_call(conn,row['project_id'] or batch_id,f'manuscript:{batch_id}:{request_id}:{index}',
+                response=agent_module_tasks.text_turn(MODULE_TASK, conn,row['project_id'] or batch_id,f'manuscript:{batch_id}:{request_id}:{index}',
                     snapshot,'manuscript_import',plan.SYSTEM_PROMPT,selection['payload'],max_tokens=checked['reserved_output_per_chunk'],
-                    guard=unchanged,scope={'batch':batch_id,'preview':fp,'index':index},call=call)
+                    guard=unchanged,scope={'batch':batch_id,'preview':fp,'index':index},call=call,
+                    owner_input={'analysis': request_id, 'indices': checked['selected_indices']})
                 if not response.get('ok'):
                     status='unknown' if response.get('error_code')=='provider_result_unknown' else 'failed'
                     result['outcomes'].append({'index':index,'status':status,'message':'模型未返回可用结果，发送状态见记录。'})
                 else:
                     parsed=plan.model_items(response['content'],selection['fragments'])
                     result['items'].extend(parsed)
-                    result['outcomes'].append({'index':index,'status':'succeeded','items':len(parsed),'usage':response.get('usage',{})})
+                    result['outcomes'].append({'index':index,'status':'succeeded','items':len(parsed),'agent_run_id':response['agent_run_id'],'usage':response.get('usage',{})})
             except ProjectServiceError as exc:
-                result['outcomes'].append({'index':index,'status':'failed','message':exc.message})
+                result['outcomes'].append({'index':index,'status':'unknown' if exc.code=='provider_result_unknown' else 'failed','message':exc.message})
             except (ValueError, KeyError, AttributeError, TypeError):
                 result['outcomes'].append({'index':index,'status':'failed','message':'模型响应无法解析，请核对后重新分析此批。'})
             except OSError:
@@ -424,6 +453,8 @@ def model_run(database,batch_id,request_id,fp,indices,call=None):
                     result['items']=[]
                     conn.execute("UPDATE manuscript_analyses SET status='stale',result=? WHERE batch_id=? AND request_id=?",(plan.dump(result),batch_id,request_id))
                     return view(conn,batch_id)
+                if result['outcomes'][-1].get('agent_run_id'):
+                    agent_module_tasks.link_output(conn, result['outcomes'][-1]['agent_run_id'], batch_id)
                 conn.execute('UPDATE manuscript_analyses SET result=? WHERE batch_id=? AND request_id=?',(plan.dump(result),batch_id,request_id))
         with conn:
             begin(conn)
@@ -434,6 +465,67 @@ def model_run(database,batch_id,request_id,fp,indices,call=None):
                 status='succeeded' if all(v['status']=='succeeded' for v in result['outcomes']) else 'partial'
             conn.execute('UPDATE manuscript_analyses SET status=?,result=? WHERE batch_id=? AND request_id=?',(status,plan.dump(result),batch_id,request_id))
         return view(conn,batch_id)
+
+
+def recover_chunk(conn, pid, task, data):
+    from paperpilot.services.tex_runtime import owner_state
+    batch_id, index = task["scope"]["batch"], task["scope"]["index"]
+    begin(conn)
+    row = writable(conn, batch_id)
+    checked, _, _ = _model_scope(conn, batch_id, data["indices"], for_recovery=True)
+    analysis = conn.execute("SELECT * FROM manuscript_analyses WHERE batch_id=? AND request_id=?",
+                            (batch_id, data["analysis"])).fetchone()
+    if (not analysis or (row["project_id"] or batch_id) != pid or checked["fingerprint"] != task["scope"]["preview"]
+            or analysis["fingerprint"] != checked["fingerprint"] or not checked["allowed"]
+            or index not in checked["selected_indices"]):
+        raise error(409, "manuscript_stale", "来源、接收方或原导入批次已变化。")
+    if analysis["status"] == "running" and owner_state(dict(analysis)) != "dead":
+        raise error(409, "manuscript_analysis_running", "原拆分进程仍可能接收结果。")
+    response = agent_module_tasks.recovery_receipt(conn, task, pid)
+    result = json.loads(analysis["result"] or "{}")
+    outcomes = result.setdefault("outcomes", [])
+    if not any(item["index"] == index and item["status"] == "succeeded" for item in outcomes):
+        selection = next(item for item in checked["selected"] if item["index"] == index)
+        items = plan.model_items(response["content"], selection["fragments"])
+        result.setdefault("items", []).extend(items)
+        result["outcomes"] = [item for item in outcomes if item["index"] != index] + [{
+            "index": index, "status": "succeeded", "items": len(items), "agent_run_id": response["agent_run_id"],
+            "usage": response.get("usage", {})}]
+        result["outcomes"].sort(key=lambda item: item["index"])
+    finished = {item["index"] for item in result["outcomes"]}
+    status = "interrupted" if finished != set(checked["selected_indices"]) else (
+        "succeeded" if all(item["status"] == "succeeded" for item in result["outcomes"]) else "partial")
+    conn.execute("UPDATE manuscript_analyses SET result=?,status=? WHERE batch_id=? AND request_id=?",
+                 (plan.dump(result), status, batch_id, data["analysis"]))
+    agent_module_tasks.link_output(conn, response["agent_run_id"], batch_id)
+
+
+def analysis_receipts(conn, batch_id, analysis_id):
+    row = writable(conn, batch_id)
+    runs = conn.execute("""SELECT r.* FROM agent_runs r WHERE project_id=?
+        AND json_extract(input_json,'$.module_task.scope.batch')=? AND json_extract(input_json,'$._owner_input.analysis')=?
+        AND NOT EXISTS(SELECT 1 FROM agent_module_candidates c WHERE c.run_id=r.id) ORDER BY created_at""",
+        (row["project_id"] or batch_id, batch_id, analysis_id))
+    receipts = []
+    for run in runs:
+        index = json.loads(run["input_json"])["module_task"]["scope"]["index"]
+        try:
+            info = agent_module_tasks.recovery_preview(conn, run)
+        except ProjectServiceError as exc:
+            info = {"run_id": run["id"], "recovery": "module", "note": exc.message}
+        receipts.append({"index": index, **info})
+    return receipts
+
+
+def recover_batch_run(conn, batch_id, run_id, payload):
+    row = writable(conn, batch_id)
+    pid = row["project_id"] or batch_id
+    run = conn.execute("""SELECT 1 FROM agent_runs WHERE id=? AND project_id=?
+        AND json_extract(input_json,'$.module_task.scope.batch')=?""", (run_id, pid, batch_id)).fetchone()
+    if not run:
+        raise error(404, "agent_run_not_found", "该批次没有此运行。")
+    agent_module_tasks.recover_output(conn, pid, run_id, payload)
+    return view(conn, batch_id)
 
 
 def current_model_candidates(conn, row, materials, main):

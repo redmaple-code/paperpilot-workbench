@@ -246,6 +246,7 @@
         const option = document.createElement("option");
         option.value = item.id;
         option.textContent = `${item.name} · ${lifecycleLabel(item.lifecycle_state)} · v${item.project_revision}${item.archived ? " · 已归档" : ""}`;
+        option.dataset.version = String(item.project_revision);
         select.append(option);
       }
       if ([...select.options].some(option => option.value === previous)) select.value = previous;
@@ -287,19 +288,26 @@
     const sourceId = $("#copyProject").value;
     const resourceId = $("#copyId").value;
     if (!sourceId || !resourceId) return setMessage("#copyStatus", "请选择已发布论文中的资源。", true);
+    const pid = projectId();
+    const body = {source_project_id:sourceId, resource_type:$("#copyType").value, resource_id:resourceId,
+      source_project_revision:Number($("#copyProject").selectedOptions[0].dataset.version), base_version:pp.data.project.project_revision};
+    const identity = JSON.stringify(body);
+    const cache = window.paperpilotAgentStore;
+    const prior = JSON.parse(cache?.read(pid, '', 'resource-copy') || 'null');
+    body.request_id = prior?.identity === identity ? prior.requestId : uid();
+    cache?.write(pid, '', 'resource-copy', JSON.stringify({identity, requestId:body.request_id}));
     try {
-      const result = await pp.api(`/api/projects/${projectId()}/copy-resource`, {
-        method: "POST",
-        body: JSON.stringify({
-          source_project_id: sourceId, resource_type: $("#copyType").value, resource_id: resourceId
-        })
-      });
+      const result = await pp.api(`/api/projects/${pid}/copy-resource`, {method:"POST", body:JSON.stringify(body)});
+      cache?.write(pid, '', 'resource-copy', '');
+      if (pid !== projectId()) return;
       await pp.reload();
+      if (pid !== projectId()) return;
       const source = result.source;
-      setMessage("#copyStatus", `资源已复制为独立快照 · 来源 ${source.project_id} · ${lifecycleLabel(source.lifecycle_state)} v${source.project_revision}${source.archived ? " · 已归档" : ""}`);
+      const permission = result.resource_type === 'corpus' ? '。在语料库的来源更新中确认本论文可用的内容与授权。' : '';
+      setMessage("#copyStatus", `资源已复制为独立快照 · 来源 ${source.project_id} · ${lifecycleLabel(source.lifecycle_state)} v${source.project_revision}${source.archived ? " · 已归档" : ""}${permission}`);
       renderResourceOrigins();
     } catch (error) {
-      setMessage("#copyStatus", errorText(error), true);
+      if (pid === projectId()) setMessage("#copyStatus", errorText(error), true);
     }
   }
 

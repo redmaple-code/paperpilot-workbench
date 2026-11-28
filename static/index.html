@@ -84,6 +84,10 @@
           </details>
           <div class="startup-actions"><button id="startStartup" type="button" class="primary">开始规划</button><button id="saveStartup" type="button">保存草稿</button><button id="reviewStartup" type="button" class="primary">提交审阅</button><button id="confirmStartup" type="button" class="primary">确认当前阶段</button><button id="cancelStartup" type="button">暂停规划</button><button id="resumeStartup" type="button">恢复规划</button></div><div id="startupSkipArea" hidden><label>跳过资源计划的原因<input id="startupSkipReason" maxlength="2000"></label><button id="skipStartup" type="button">明确跳过此可选阶段</button></div><div class="startup-recovery"><label>回退至<select id="startupBackTarget"></select></label><button id="backStartup" type="button">回退并保留历史</button><button id="restartStartup" type="button">新建规划分支</button></div></div>
           <section id="startupConflict" class="startup-conflict" hidden aria-labelledby="startupConflictTitle"><h4 id="startupConflictTitle">工作流已变化，本地输入已保留</h4><p id="startupConflictInfo"></p><details open><summary>服务端已保存内容</summary><pre id="startupServerDraft"></pre></details><button id="rebaseStartupDraft" type="button">核对后，以当前版本继续编辑本地草稿</button><button id="useServerStartup" type="button">采用服务端版本，保留本地草稿备份</button></section>
+          <details><summary>按工作流版本比较规划</summary>
+            <label>历史版本<input id="planHistoryVersion" type="number" min="1" value="1"></label>
+            <button id="comparePlanVersion" type="button">与当前规划比较</button><pre id="planVersionDiff" aria-live="polite"></pre>
+          </details>
           <details id="startupLocalBackup" hidden><summary>本地未提交草稿备份</summary><pre id="startupBackupText"></pre></details>
         </section>
         <details id="styleLearningPanel" class="style-learning">
@@ -150,6 +154,11 @@
           <label>图像生成/编辑单张估计费率（USD，未知留空）<input id="providerImagePrice" type="number" min="0" step="0.001"></label><label>视觉核验单次估计费率（USD，未知留空）<input id="providerVisionPrice" type="number" min="0" step="0.001"></label>
           <button id="providerSave" type="button">保存配置草稿</button>
           <p id="providerVersionStatus"></p>
+          <details id="paperProviderAudit"><summary>本论文的模型调用记录</summary>
+            <button type="button" id="loadProviderAudit">查看最近调用</button>
+            <button type="button" id="clearProviderAudit">清理本论文审计记录</button>
+            <div id="providerAuditRows" aria-live="polite"></div>
+          </details>
           <label>本次操作临时密钥（仅临时模式；提交后释放）<input id="providerTemporaryKey" type="password" autocomplete="off" maxlength="500"></label>
           <label>生成测试方式<select id="providerTestMode"><option value="chat">文本生成</option><option value="stream">流式文本</option><option value="image_generation">图像生成</option><option value="image_edit">参考图编辑</option><option value="vision_analysis">视觉分析</option></select></label>
           <label><input id="providerTestConsent" type="checkbox">授权向此配置地址发送固定无论文测试输入</label>
@@ -288,6 +297,11 @@
           <p id="drawingStatus" role="status" aria-live="polite">建议阶段在本地运行，不调用外部模型。</p>
           <details class="drawing-provider"><summary>配置图像提供方与能力</summary><p class="muted">根据提供方文档登记实际能力和单张费率（USD）。登记结果不会被当成真实连接测试。环境认证使用服务端已配置且地址一致的凭据。</p><label>配置名称<input id="drawingProviderName" maxlength="160" placeholder="例如：研究用图像模型"></label><label>API 地址（包含 /v1）<input id="drawingProviderUrl" placeholder="https://api.example.com/v1"></label><label>认证方式<select id="drawingProviderAuth"><option value="environment">环境凭据</option><option value="none">本机免认证服务</option></select></label><label>图像模型编号<input id="drawingProviderModel" maxlength="200"></label><label class="drawing-check"><input id="drawingProviderGenerate" type="checkbox" checked>支持图片生成</label><label class="drawing-check"><input id="drawingProviderEdit" type="checkbox">支持参考图编辑</label><label class="drawing-check"><input id="drawingProviderMask" type="checkbox">支持遮罩编辑</label><label>单张费率（USD，未知留空）<input id="drawingProviderPrice" type="number" min="0" step="0.001"></label><button id="saveDrawingProvider" type="button">保存、启用并绑定当前论文</button></details>
           <label>继续已有任务<select id="drawingRunSelect"><option value="">暂无任务</option></select></label>
+          <details id="drawingRulesPanel"><summary>图像风格规则</summary>
+            <label>适用类型<select id="ruleKind"><option value="structured_svg">结构化流程图</option><option value="scene_graph">可编辑图形</option><option value="ai_image">AI 图片</option></select></label>
+            <label>规则参数（JSON）<textarea id="ruleValues" rows="2" placeholder='{"fill":"#edf2f0"}'></textarea></label>
+            <button id="addDrawingRule" type="button">保存规则候选</button><button id="listDrawingRules" type="button">查看规则与审批状态</button>
+            <div id="drawingRuleList" aria-live="polite"></div></details>
           <div id="drawingRunDetails" hidden>
             <div id="drawingRecommendation" class="drawing-recommendation"></div>
             <label>本次绘图方式<select id="drawingType"><option value="structured_svg">结构化流程图 · 本地</option><option value="scene_graph">可编辑图形 · 本地</option><option value="ai_image">AI 图片 · 外部模型</option></select></label>
@@ -296,7 +310,7 @@
 证据
 结论</textarea></label><p class="muted">按顺序连接节点。自由布局可在下方修改坐标和形状。</p><div id="drawingSceneEditor" hidden><div class="drawing-canvas-size"><label>画布宽<input id="drawingWidth" type="number" min="100" max="4000" value="900"></label><label>画布高<input id="drawingHeight" type="number" min="100" max="4000" value="500"></label><button id="layoutDrawingNodes" type="button">根据文字重建节点</button></div><div id="drawingNodeRows"></div></div></div>
             <div id="drawingImageFields" hidden><label>图像描述<textarea id="drawingImagePrompt" maxlength="12000" rows="4"></textarea></label><label>尺寸<select id="drawingImageSize"><option>1024x1024</option><option>1536x1024</option><option>1024x1536</option></select></label><label>参考图<select id="drawingInputAsset"><option value="">不使用参考图</option></select></label><label>遮罩<select id="drawingMaskAsset"><option value="">不使用遮罩</option></select></label><p id="drawingCapabilities" class="muted"></p><label>本次费用上限（USD，可留空）<input id="drawingBudget" type="number" min="0" step="0.01" placeholder="未设置金额硬上限"></label><label class="drawing-check"><input id="drawingExternalConsent" type="checkbox">授权将本次描述、参考图与遮罩发送到所选图像提供方</label><label class="drawing-check"><input id="drawingUnknownPrice" type="checkbox">已知本次费率未知，仍确认执行一次</label><p class="muted">费率未知且设置金额硬上限时无法执行。可在“设置”的模型配置中选择其他提供方。</p></div>
-            <details><summary>本次图像风格</summary><label>填充色<input id="drawingFill" type="color" value="#edf2f0"></label><label class="drawing-check"><input id="drawingUseFill" type="checkbox">本次使用该填充色（优先于已批准规则，仅用于本地图形）</label><pre id="drawingStyleSources" class="drawing-sources"></pre></details>
+            <details><summary>本次图像风格</summary><label>填充色<input id="drawingFill" type="color" value="#edf2f0"></label><label class="drawing-check"><input id="drawingUseFill" type="checkbox">本次使用该填充色（优先于已批准规则，仅用于本地图形）</label><button type="button" id="previewDrawingPlan">按当前输入预览风格计划</button><pre id="drawingStyleSources" class="drawing-sources"></pre></details>
             <div class="visual-asset-actions"><button id="confirmDrawingType" type="button">确认类型与输入</button><button id="undoDrawingEdit" type="button">撤销编辑</button><button id="redoDrawingEdit" type="button">重做编辑</button><button id="dispatchDrawingRun" class="primary" type="button">生成候选预览</button><button id="cancelDrawingRun" type="button">取消任务</button><button id="reconcileDrawingRun" type="button">对账与恢复</button><button id="copyDrawingRun" type="button">复制为新任务</button></div>
             <div id="drawingCandidateList"></div>
           </div>
@@ -402,7 +416,9 @@
         </form>
         <p id="visualAssetStatus" class="visual-status" role="status" aria-live="polite">选择文件开始；支持 PNG、JPEG、WebP、SVG、PDF，最大 20 MB。</p>
         <div class="visual-workspace">
-          <aside class="visual-library" aria-label="当前论文图像资产"><div class="visual-library-heading"><h3>论文图像</h3><label><input id="visualShowArchived" type="checkbox">显示归档</label></div><div id="visualAssetList"></div></aside>
+          <aside class="visual-library" aria-label="当前论文图像资产"><div class="visual-library-heading"><h3>论文图像</h3><label><input id="visualShowArchived" type="checkbox">显示归档</label></div><div id="visualAssetList"></div>
+            <details><summary>图像存储检查</summary><button type="button" id="checkAssetStorage">检查文件</button>
+              <button type="button" id="cleanAssetStorage" hidden>清理已列出的孤立文件</button><pre id="assetStorageResult" aria-live="polite"></pre></details></aside>
           <section id="visualAssetDetail" class="visual-detail" aria-label="图像预览与版本"><div class="visual-empty"><h3>为论文整理第一张图</h3><p>导入后可查看预览、保留来源，再把所选版本插入正文。历史版本会为已有引用保留。</p></div></section>
         </div>
         <details class="visual-copy"><summary>从其他论文复制图像</summary><p class="muted">复制后建立独立版本，来源论文的后续修改不会同步到这里。</p><div class="visual-copy-fields"><label>来源论文<select id="visualSourceProject"><option value="">选择论文</option></select></label><label>来源图像<select id="visualSourceVersion"><option value="">先选择来源论文</option></select></label><button id="copyVisualAsset" type="button">复制到当前论文</button></div></details>
@@ -412,6 +428,8 @@
           <details><summary>参考证据与定位（可选）</summary><label>语料原文<select id="evidenceCorpus"><option value="">不使用语料原文</option></select></label><label>参考图像页<select id="evidenceSourceAsset"><option value="">不使用参考图</option></select></label><p class="muted">区域使用相对坐标，范围 0～1；有参考图与区域才能提取颜色候选。文本原文不替代视觉页证据。</p><div class="drawing-canvas-size"><label>左侧位置<input id="evidenceRegionX" type="number" min="0" max="0.99" step="0.01" value="0"></label><label>顶部位置<input id="evidenceRegionY" type="number" min="0" max="0.99" step="0.01" value="0"></label><label>宽度<input id="evidenceRegionWidth" type="number" min="0.01" max="1" step="0.01" value="1"></label><label>高度<input id="evidenceRegionHeight" type="number" min="0.01" max="1" step="0.01" value="1"></label></div></details>
           <details><summary>可选云端视觉核验</summary><p class="muted">仅使用当前绑定且已登记视觉分析能力的模型。会发送待检图、已选择的参考图区域；语料原文不发送。先预览容量和接收方，再授权发送。</p><button type="button" id="previewVisualCapacity">预览视觉容量（仅本地）</button><button type="button" id="repairVisualCapacity">补齐视觉模型容量</button><p id="visualCapacityPreview" role="status" aria-live="polite">尚未预览；仅做本地核验无需模型容量。</p><label class="drawing-check"><input id="evidenceCloud" type="checkbox">已核对预览，本次启用并授权云端视觉核验</label><label class="drawing-check"><input id="evidenceUnknownPrice" type="checkbox">费率未知，仍确认本次执行</label><label>本次费用上限（USD，可留空）<input id="evidenceBudget" type="number" min="0" step="0.01"></label></details>
           <button id="runVisualEvidence" type="button" class="primary">执行核验</button>
+          <details><summary>核验任务对账</summary><label>任务编号<input id="visionRecoveryId" autocomplete="off"></label>
+            <button type="button" id="reconcileVisionRun">核对任务记录</button></details>
           <p id="visualEvidenceStatus" role="status" aria-live="polite">默认只在本地执行检查。科学真实性需要证据与人工判断。</p>
           <label>历史报告<select id="visualReportSelect"><option value="">暂无报告</option></select></label>
           <div id="visualReportDetail"></div>
@@ -502,8 +520,8 @@
           </div>
           <div class="card">
             <h3>语料库</h3>
-            <input id="corpusTitle" placeholder="标题">
-            <textarea id="corpusContent" placeholder="语料内容"></textarea>
+            <input id="corpusTitle" placeholder="标题" aria-label="语料标题">
+            <textarea id="corpusContent" placeholder="语料内容" aria-label="语料内容"></textarea>
             <button id="addCorpus">添加语料</button>
             <ul id="corpusList"></ul>
           </div>
@@ -663,55 +681,57 @@
     <p id="projectSwitchDescription"></p>
     <div id="projectSwitchActions" class="dialog-actions"></div>
   </dialog>
-  <script src="/static/app.js?v=20261123-outline"></script>
-  <script src="/static/workflow-ui.js?v=20261110-conversation"></script>
-  <script src="/static/project-management-ui.js?v=20261122-fulltext"></script>
+  <script src="/static/app.js?v=20261125-all-modules"></script>
+  <script src="/static/workflow-ui.js?v=20261126-agent-modules"></script>
+  <script src="/static/project-management-ui.js?v=20261126-resource-copy"></script>
   <script src="/static/development-ui.js?v=20261123-outline"></script>
-  <script src="/static/visual-assets-ui.js?v=20261120-results"></script>
-  <script src="/static/visual-generation-ui.js?v=20261110-conversation"></script>
-  <script src="/static/visual-evidence-ui.js?v=20261110-conversation"></script>
-  <script src="/static/startup-workflow-ui.js?v=20261110-conversation"></script>
+  <script src="/static/visual-assets-ui.js?v=20261126-fixed-ref"></script>
+  <script src="/static/visual-generation-ui.js?v=20261126-agent-modules"></script>
+  <script src="/static/visual-evidence-ui.js?v=20261126-agent-modules"></script>
+  <script src="/static/startup-workflow-ui.js?v=20261126-agent-modules"></script>
   <script src="/static/style-learning-ui.js?v=20261110-conversation"></script>
-  <script src="/static/provider-settings-ui.js?v=20261110-conversation"></script>
+  <script src="/static/provider-settings-ui.js?v=20261126-agent-modules"></script>
   <script src="/static/pdf-reading-ui.js?v=20261110-conversation"></script>
   <link rel="stylesheet" href="/static/stage3.css?v=20261110-conversation">
   <script src="/static/resource-workbench-ui.js?v=20261110-conversation"></script>
   <script src="/static/citation-review-ui.js?v=20261110-conversation"></script>
-  <link rel="stylesheet" href="/static/workspace.css?v=20261110-conversation">
+  <link rel="stylesheet" href="/static/workspace.css?v=20261125-all-modules">
   <link rel="stylesheet" href="/static/workflow-guide.css?v=20261123-outline">
   <link rel="stylesheet" href="/static/research-design.css?v=20261110-conversation">
-  <script src="/static/workspace-ui.js?v=20261123-results-v2"></script>
-  <script src="/static/results-ui.js?v=20261123-results-v2"></script>
+  <script src="/static/workspace-ui.js?v=20261126-agent-modules"></script>
+  <script src="/static/results-ui.js?v=20261125-all-modules"></script>
   <link rel="stylesheet" href="/static/agent-chat.css?v=20261110-conversation">
   <script src="/static/agent-conversation-store.js?v=20261110-conversation"></script>
-  <script src="/static/agent-chat-ui.js?v=20261123-result-folding"></script>
+  <script src="/static/agent-chat-ui.js?v=20261126-reviewed-drafts"></script>
   <link rel="stylesheet" href="/static/editor-live.css?v=20261110-conversation">
   <script src="/static/editor-live-ui.js?v=20261110-conversation"></script>
-  <script src="/static/agent-panel-ui.js?v=20261110-conversation"></script>
+  <script src="/static/agent-panel-ui.js?v=20261125-all-modules"></script>
   <link rel="stylesheet" href="/static/agent-business-cards.css?v=20261110-conversation">
   <link rel="stylesheet" href="/static/workflow-navigation.css?v=20261110-conversation">
-  <script src="/static/agent-business-cards.js?v=20261111-workspace-v4"></script>
+  <script src="/static/agent-business-cards.js?v=20261126-agent-modules"></script>
   <script src="/static/agent-research-cards.js?v=20261110-conversation"></script>
   <script src="/static/vendor/x6.min.js"></script>
-  <link rel="stylesheet" href="/static/structure-workbench.css?v=20261123-chapter-map-v2">
-  <script type="module" src="/static/structure-workbench-ui.js?v=20261123-chapter-map-v2"></script>
+  <link rel="stylesheet" href="/static/structure-workbench.css?v=20261124-outline-sidebar">
+  <script type="module" src="/static/structure-workbench-ui.js?v=20261126-module-review"></script>
   <script src="/static/workflow-guide-ui.js?v=20261110-conversation"></script>
   <script src="/static/research-design-ui.js?v=20261110-conversation"></script>
   <link rel="stylesheet" href="/static/research-workspace.css?v=20261110-conversation">
   <script src="/static/notifications-ui.js?v=20261110-conversation"></script>
   <script src="/static/research-workspace-ui.js?v=20261111-workspace-v4"></script>
   <link rel="stylesheet" href="/static/pr1-integration.css?v=20261110-conversation">
-  <link rel="stylesheet" href="/static/agent-sidebar.css?v=20261110-conversation">
-  <link rel="stylesheet" href="/static/conversation-workspace.css?v=20261110-conversation">
-  <script src="/static/conversation-workspace-ui.js?v=20261123-results-v2"></script>
-  <link rel="stylesheet" href="/static/conversation-product.css?v=20261119-import-results">
-  <script src="/static/conversation-product-ui.js?v=20261123-results-v2"></script>
+  <link rel="stylesheet" href="/static/agent-sidebar.css?v=20261124-outline-sidebar">
+  <link rel="stylesheet" href="/static/conversation-workspace.css?v=20261124-innovation">
+  <link rel="stylesheet" href="/static/innovations.css?v=20261124-agent">
+  <script src="/static/innovations.js?v=20261126-module-review"></script>
+  <script src="/static/conversation-workspace-ui.js?v=20261126-agent-modules"></script>
+  <link rel="stylesheet" href="/static/conversation-product.css?v=20261125-module-pages">
+  <script src="/static/conversation-product-ui.js?v=20261126-agent-modules"></script>
   <link rel="stylesheet" href="/static/result-conversation.css?v=20261123-result-folding">
-  <script src="/static/result-conversation-ui.js?v=20261123-result-accepted"></script>
-  <link rel="stylesheet" href="/static/term-comparison.css?v=20261122-review">
-  <script src="/static/term-comparison-ui.js?v=20261123-terms"></script>
+  <script src="/static/result-conversation-ui.js?v=20261126-agent-modules"></script>
+  <link rel="stylesheet" href="/static/term-comparison.css?v=20261123-term-edit">
+  <script src="/static/term-comparison-ui.js?v=20261123-term-edit"></script>
   <link rel="stylesheet" href="/static/term-library.css?v=20261123-reference-batch">
-  <script src="/static/term-library-ui.js?v=20261123-term-edit"></script>
-  <script src="/static/manuscript-import-ui.js?v=20261123-results-v2"></script>
+  <script src="/static/term-library-ui.js?v=20261124-term-aliases"></script>
+  <script src="/static/manuscript-import-ui.js?v=20261126-agent-modules"></script>
 </body>
 </html>

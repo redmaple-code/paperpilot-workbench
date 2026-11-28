@@ -96,6 +96,8 @@ def test_agent_tool_returns_opaque_pointer_only(client):
     data = payload(b"x,loss\n0,42301\n1,29111\n", "orig", title="训练误差")
     ok(client.post(root + "/results", json=data))
     with app.db() as conn:
+        conn.execute("""INSERT INTO agent_runs(id,project_id,conversation_id,request_id,status,created_at,updated_at)
+                        VALUES('test-agent',?,?,'test-agent','running','now','now')""", (pid, cid))
         result = result_conversations.prepare_tool({"instruction": "用训练误差数据画折线，Y 轴用 loss"},
             {"conn": conn, "project_id": pid, "conversation_id": cid, "run_id": "test-agent"})
     assert set(result["cards"][0]) == {"kind", "id", "project_id", "conversation_id", "title"}
@@ -237,6 +239,16 @@ def test_agent_result_grouping_uses_anonymous_descriptors_and_respects_manual_la
     finished = wait_run(client, pid, run["id"])
     assert finished["status"] == "succeeded" and finished["result"]["cards"], finished
     assert finished["result"]["context_manifest"]["scope"] == "result-library"
+    from tests.test_agent_actions import preview, apply
+    card = finished["result"]["cards"][0]
+    assert card["target"]["kind"] == "result_groups"
+    before = ok(client.get(result + "/library"))["groups"]
+    assert "同字段剖面" not in [g["title"] for g in before]
+    review = preview(client, pid, card)
+    assert review["diff"]["groups"][0]["name"] == "同字段剖面"
+    assert ok(client.get(result + "/library"))["groups"] == before
+    assert ok(apply(client, pid, card, review, "accept-groups"))["result"]["grouped_count"] == 2
+    assert ok(apply(client, pid, card, review, "accept-groups"))["idempotent_replay"]
     groups = {group["title"]: group for group in ok(client.get(result + "/library"))["groups"]}
     assert groups["同字段剖面"]["items"][0]["dataset_id"] == second["dataset_id"]
     assert groups["手工定组"]["items"][0]["dataset_id"] == first["dataset_id"]

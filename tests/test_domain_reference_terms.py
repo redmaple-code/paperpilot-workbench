@@ -229,3 +229,67 @@ def test_batch_is_atomic_and_preserves_evidence_in_one_version(client):
     assert terms['WENO-Z+']['definition'] == ''
     assert {term['reference_sources'][0]['published_in_version'] for term in terms.values()} == {2}
     assert [item['term'] for item in proposals(client, fluid)['items']] == ['WENO-Z']
+
+
+def test_reference_candidate_and_published_edits_keep_evidence_and_versions(client):
+    fluid = domain(client, '术语编辑')
+    p = paper(client, '编辑样稿', fluid)
+    quote = 'WENO-Z+ scheme is used for conservative reconstruction.'
+    ref = reference(client, 'Scheme notes', quote)
+    link(client, p, ref, 'scheme')
+    base = f'/api/domains/{fluid}'
+    other = client.post(base + '/resources', json={
+        'resource_type': 'term', 'title': '已收录格式', 'content': '另一个术语。',
+    })
+    assert other.is_success
+    item = proposals(client, fluid)['items'][0]
+    changes = {'term': 'WENO-Z+ 格式', 'definition': '', 'aliases': 'WENO-Z+'}
+    duplicate = decide(client, fluid, item, 1, edits=changes | {'aliases': '已收录格式'})
+    assert duplicate.json()['detail']['code'] == 'domain_term_conflict'
+    accepted = decide(client, fluid, item, 1, edits=changes)
+    assert accepted.is_success, accepted.text
+    assert proposals(client, fluid)['items'] == []
+    original = next(term for term in client.get(base + '/terms').json() if term['term'] == changes['term'])
+    assert original['definition'] == ''
+    assert original['reference_sources'][0]['quote'] == quote
+
+    # Paper-submitted and older glossary entries can exist without a resource mirror.
+    with app.db() as conn:
+        conn.execute('DELETE FROM domain_resources WHERE domain_id=? AND title=?', (fluid, original['term']))
+    path = base + '/terms/' + original['id']
+    edit = {'term': '修正权重重构', 'definition': '基于修正权重的重构。', 'aliases': 'WENO-Z+，Z-plus',
+            'expected_version': 2, 'request_id': 'edit-reference-term'}
+    duplicate = client.put(path, json=edit | {'term': '已收录格式'})
+    assert duplicate.json()['detail']['code'] == 'domain_term_conflict'
+    result = client.put(path, json=edit)
+    assert result.is_success, result.text
+    assert client.put(path, json=edit).json() == result.json()
+    stale = client.put(path, json=edit | {'request_id': 'stale-edit'})
+    assert stale.json()['detail']['code'] == 'domain_version_conflict'
+    latest = next(term for term in client.get(base + '/terms').json() if term['id'] == result.json()['id'])
+    assert latest['version'] == 3
+    assert all(latest[field] == edit[field] for field in ('term', 'definition', 'aliases'))
+    assert latest['reference_sources'] == original['reference_sources']
+    assert original in client.get(base + '/terms?version=2').json()
+
+
+def test_manual_domain_term_accepts_aliases_and_checks_conflicts(client):
+    fluid = domain(client, '手动维护术语')
+    base = f'/api/domains/{fluid}/terms'
+    values = {'term': '通量滤波器', 'aliases': 'FF, Flux filter，ff', 'expected_version': 1,
+              'request_id': 'add-with-aliases'}
+    response = client.post(base, json=values)
+    assert response.is_success, response.text
+    created = response.json()
+    assert created['aliases'] == 'FF，Flux filter'
+    assert created['definition'] == ''
+    assert client.post(base, json=values).json() == created
+    assert client.get(base).json() == [created]
+    assert client.get(base + '?version=1').json() == []
+
+    conflict = client.post(base, json=values | {
+        'term': '第二个滤波器', 'aliases': 'ff', 'expected_version': 2, 'request_id': 'conflicting-alias',
+    })
+    assert conflict.status_code == 409
+    assert conflict.json()['detail']['code'] == 'domain_term_conflict'
+    assert client.get(base).json() == [created]

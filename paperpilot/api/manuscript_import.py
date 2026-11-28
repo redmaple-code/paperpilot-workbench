@@ -9,6 +9,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from paperpilot.domain.agent_conversation_schemas import ResumeIn
 from paperpilot.services import manuscript_apply as adoption, manuscript_import as store, manuscript_sources as parser
 from paperpilot.services.project_errors import ProjectServiceError
 from paperpilot.services import term_comparison
@@ -143,6 +144,14 @@ def create_router(database, storage_root, seed_workspace, model_call):
             return store.model_run(database,batch_id,payload.request_id,payload.fingerprint,payload.chunks,call=model_call)
         except ProjectServiceError as exc:
             raise HTTPException(exc.status_code,detail={'code':exc.code,'message':exc.message}) from exc
+
+    @router.get('/{batch_id}/analyses/{analysis_id}/receipts')
+    def receipts(batch_id: str, analysis_id: str):
+        return using(store.analysis_receipts, batch_id, analysis_id)
+
+    @router.post('/{batch_id}/runs/{run_id}/recover')
+    def recover(batch_id: str, run_id: str, payload: ResumeIn):
+        return using(store.recover_batch_run, batch_id, run_id, payload.model_dump(), write=True)
 
     @router.get('/{batch_id}/preview')
     def split_preview(batch_id:str):

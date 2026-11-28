@@ -83,7 +83,7 @@ def create_router(database, project_read):
         project = project_read(project_id)
         with connection(project_id) as conn:
             return {"sources": sources.sources(conn, project_id), "support": sources.support_options(conn, project_id),
-                    "read_only": project["lifecycle_state"] == "published", "project_name": project["name"]}
+                    "read_only": bool(project["archived"]) or project["lifecycle_state"] == "published", "project_name": project["name"]}
 
     @router.get("/{point_id}")
     def read_point(project_id: str, point_id: str, version: int | None = None):

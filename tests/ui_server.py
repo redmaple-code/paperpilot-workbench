@@ -4,6 +4,7 @@ import argparse
 from contextlib import closing
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -19,7 +20,33 @@ if str(ROOT) not in sys.path:
 import app
 
 
-def fake_call_ai(action, prompt, content, selection, model, base_url=None, context="", max_tokens=None):
+def fake_call_ai(action, prompt, content, selection, model, base_url=None, context="", max_tokens=None, **kwargs):
+    messages = kwargs.get("messages") or []
+    names = {tool["function"]["name"] for tool in (kwargs.get("tools") or [])}
+    if "read_innovation_context" in names:
+        from tests.provider_fixtures import innovation_agent_fixture
+        return innovation_agent_fixture(messages)
+    if "traceify_context" in names:
+        system = next(message["content"] for message in messages if message["role"] == "system")
+        workspace_id = re.search(r'"workspace_id":"(ws-[^"]+)"', system)[1]
+        previous = [json.loads(message["content"])["data"] for message in messages if message["role"] == "tool"]
+        if previous and "traceify_record_result" not in names:
+            return {"ok": True, "content": "讨论建议：先把研究问题与实验边界分开讲，再决定是否重排章节。", "usage": {"total_tokens": 80}}
+        if any(item.get("draft_id") for item in previous):
+            return {"ok": True, "content": "已调整引言的写作目标，请查看大纲草稿。", "usage": {"total_tokens": 80}}
+        if previous:
+            sections = previous[-1]["paper_outline"]
+            name, args = "traceify_record_result", {
+                "workspace_id": workspace_id, "batch_key": "ui-outline-request", "expected_draft_revision": 0,
+                "result": {"complete": True, "outline_updates": [
+                    {"section_id": sections[0]["section_id"], "purpose": "先讲清研究问题，再介绍实验边界。"},
+                ]},
+            }
+        else:
+            name, args = "traceify_context", {"workspace_id": workspace_id}
+        return {"ok": True, "content": "", "tool_calls": [
+            {"id": name + "-ui", "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}},
+        ], "usage": {"total_tokens": 80}}
     if action == 'citation_compare' and '附加协议citation-review-v3' in prompt:
         data=json.loads(prompt.split('审查输入 JSON：\n',1)[1].split('\n附加协议',1)[0])
         findings=[]
@@ -31,8 +58,17 @@ def fake_call_ai(action, prompt, content, selection, model, base_url=None, conte
     if prompt.startswith('将所给术语建议归入指定领域'):
         return {'ok': True, 'content': json.dumps({'suggested_term': '资源术语', 'suggested_definition': '待人工确认定义', 'suggested_aliases': '', 'confidence': .35, 'basis': '隔离测试的低置信度建议'})}
     if prompt.startswith('为当前结构化大纲提出节点修改'):
-        data = json.loads(prompt.rsplit('\n', 1)[-1])
-        operations = [{'op': 'update_node', 'id': data['nodes'][0]['id'], 'changes': {'title': '人工选择后的引言'}}] if data['nodes'] else []
+        nodes = []
+        for line in prompt.splitlines():
+            if line.startswith('现有节点：'):
+                nodes = json.loads(line.removeprefix('现有节点：'))
+            elif line.startswith('{'):
+                data = json.loads(line)
+                if data.get('module') == 'outline':
+                    nodes = data['content']['nodes']
+                elif 'nodes' in data:
+                    nodes = data['nodes']
+        operations = [{'op': 'update_node', 'id': nodes[0]['id'], 'changes': {'title': '人工选择后的引言'}}] if nodes else []
         operations.append({'op': 'add_node', 'node': {'id': 'ui-suggested-methods', 'title': '不选则不添加的方法'}})
         return {'ok': True, 'content': json.dumps({'operations': operations})}
     if action == "term_logic_check":

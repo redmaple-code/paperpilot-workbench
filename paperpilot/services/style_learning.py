@@ -12,6 +12,19 @@ import uuid
 
 from paperpilot.services.project_errors import ProjectServiceError
 from paperpilot.services.style_profile import StyleProfile
+from paperpilot.services.agent_module_context import InputProvider, ModuleInput
+
+
+def _agent_input(conn, scope):
+    profile = effective_profile(conn, scope.project_id)
+    if profile.status == "active":
+        return ModuleInput([{"id": profile.profile_id, "version": profile.version,
+                             "consent": profile.consent_id, "sources": list(profile.source_versions)}],
+                           list(profile.instructions))
+
+
+AGENT_INPUT = InputProvider("style", 1, "获批文风规则", "constraint", ("paper", "structure"),
+                            ("turn", "delegate:writing", "delegate:outline", "tool:write_draft"), _agent_input)
 
 SCOPES = {"accepted_edit", "rejected_edit", "example", "feedback"}
 

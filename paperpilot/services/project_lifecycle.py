@@ -173,3 +173,13 @@ def apply_lifecycle_command(
         (uuid.uuid4().hex, project_id, request_id, command, current, target, expected, json.dumps(result, ensure_ascii=False), stamp),
     )
     return result
+
+
+def agent_release(conn, scope):
+    check = latest_release_check(conn, scope.project_id)
+    if check:
+        build = check["result"].get("compile") or {}
+        return [{"id": check["id"], "version": check["project_revision"], "current": check["current"],
+                 "status": check["status"], "compile_ok": check["compile_ok"], "missing_citations": check["missing_citations"],
+                 "build_job_id": build.get("build_job_id"), "snapshot_id": build.get("snapshot_id")}]
+    return []

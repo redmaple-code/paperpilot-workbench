@@ -1,4 +1,3 @@
-from typing import Literal
 from pydantic import Field, StrictInt
 from paperpilot.domain.drawing_schemas import StrictModel
 
@@ -7,7 +6,7 @@ class ActionCreateIn(StrictModel):
     request_id: str = Field(min_length=1, max_length=120)
     conversation_id: str = Field(default="", max_length=120)
     run_id: str = Field(default="", max_length=120)
-    operation: Literal["outline", "logic", "term", "corpus", "reference", "oa", "research", "planning", "structure_outline"]
+    operation: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
     base_version: int = Field(ge=0)
     payload: dict
     source_refs: list[dict] = Field(default_factory=list, max_length=30)

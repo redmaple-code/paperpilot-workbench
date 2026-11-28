@@ -52,10 +52,11 @@ def initialize_schema(conn):
 def source_snapshot(conn, project_id, ref):
     if not ref:
         return None
-    source = conn.execute("SELECT s.* FROM corpus_source_versions s JOIN corpus c ON c.id=s.corpus_id WHERE c.project_id=? AND s.corpus_id=? AND s.version=?", (project_id, ref["corpus_id"], ref["version"])).fetchone()
-    current = conn.execute("SELECT MAX(version) FROM corpus_source_versions WHERE corpus_id=?", (ref["corpus_id"],)).fetchone()[0]
-    if not source or source["permission_state"] != "authorized" or source["status"] != "active" or current != ref["version"]:
-        raise ProjectServiceError(409, "source_unavailable", "所选原文版本不可用、已更新或授权已撤回，请重新选择来源。")
+    from paperpilot.services import corpus_lifecycle
+    try:
+        source = corpus_lifecycle.authorized_source(conn, project_id, {"id":ref["corpus_id"], "version":ref["version"]}, with_text=True)
+    except ProjectServiceError as exc:
+        raise ProjectServiceError(409, "source_unavailable", "所选原文版本不可用、已更新或授权已撤回，请重新选择来源。") from exc
     return {"corpus_id": ref["corpus_id"], "version": ref["version"], "sha256": assets.digest(source["content"].encode()), "permission_state": source["permission_state"], "status": source["status"]}
 
 
@@ -149,7 +150,8 @@ def get_run(conn, project_id, run_id):
 def read_run(conn, project_id, run_id):
     run = get_run(conn, project_id, run_id)
     report = conn.execute("SELECT id FROM visual_reports WHERE run_id=?", (run_id,)).fetchone()
-    return {"id": run_id, "status": run["status"], "error_code": run["error_code"], "snapshot": json.loads(run["snapshot_json"]), "report_id": report["id"] if report else None,
+    from paperpilot.services.agent_media import VISION
+    return {"id": run_id, "agent_run_id": VISION.run_id(project_id,run_id) if json.loads(run["gate_json"]) else None, "status": run["status"], "error_code": run["error_code"], "snapshot": json.loads(run["snapshot_json"]), "report_id": report["id"] if report else None,
         "usage": json.loads(run["usage_json"]), "capacity": json.loads(run['gate_json']).get('capacity'), "created_at": run["created_at"], "stale_reasons": stale_reasons(conn, project_id, json.loads(run["snapshot_json"]), json.loads(run["gate_json"]))}
 
 
@@ -209,11 +211,42 @@ def local_check(conn, storage_root, project_id, frozen):
     return findings, images
 
 
+def _save_report(conn, project_id, run_id, frozen, findings, usage, result_state, error_code, agent_run_id=None):
+    from paperpilot.services import agent_module_tasks
+    if not conn.execute("SELECT 1 FROM visual_reports WHERE run_id=?", (run_id,)).fetchone():
+        report_id = uuid.uuid4().hex
+        statuses = {f["status"] for f in findings}
+        summary = next((s for s in ("failed", "unknown", "needs_human_review", "warning") if s in statuses), "pass")
+        conn.execute("INSERT INTO visual_reports VALUES(?,?,?,?,?,?,?,?)", (report_id, run_id, project_id, 1, assets.compact(frozen), summary, assets.compact(["自动检查不能替代人工核验或科学真实性验证。"]), assets.stamp()))
+        if agent_run_id:
+            agent_module_tasks.link_output(conn, agent_run_id, report_id)
+        for f in findings:
+            conn.execute("INSERT INTO visual_findings VALUES(?,?,?,?,?,?,?,?,?)", (uuid.uuid4().hex, report_id, f["check"], f["status"], f["message"], assets.compact(f["location"]), assets.digest(assets.compact(frozen["rule_plan"]).encode()), f["limitations"], f["method"]))
+        conn.execute("UPDATE visual_check_runs SET status=?,error_code=?,usage_json=?,updated_at=? WHERE id=?", (result_state, error_code, assets.compact(usage), assets.stamp(), run_id))
+
+
+def recover_report(conn, storage_root, pid, task, data):
+    from paperpilot.services import agent_module_tasks, provider_runtime, visual_provider
+    run_id = task["request_id"]
+    run = get_run(conn, pid, run_id)
+    frozen, gate = json.loads(run["snapshot_json"]), json.loads(run["gate_json"])
+    findings, images = local_check(conn, storage_root, pid, frozen)
+    jobs.begin(conn)
+    run = get_run(conn, pid, run_id)
+    if run["status"] not in {"queued", "running", "unknown"} or not images or stale_reasons(conn, pid, frozen, gate):
+        raise ProjectServiceError(409, "stale_input", "原核验任务、授权或图像已变化。")
+    visual_provider.verify_gate(conn, pid, gate)
+    response = agent_module_tasks.recovery_receipt(conn, task, pid)
+    _save_report(conn, pid, run_id, frozen, findings + response["findings"], response["usage"], "completed", None, response["agent_run_id"])
+    provider_runtime.finish_audit(conn, run_id, "completed", None, response["usage"], 0)
+
+
 def execute(database, storage_root, project_write, project_id, run_id,temporary_key=None):
     started=time.perf_counter()
-    from paperpilot.adapters.visual_vision import analyze
+    from paperpilot.services import agent_media
     conn = database()
     findings, usage, error_code, result_state = [], {}, None, "completed"
+    agent_run_id = None
     try:
         with conn:
             jobs.begin(conn)
@@ -235,13 +268,11 @@ def execute(database, storage_root, project_write, project_id, run_id,temporary_
             if not images:
                 findings.append(finding("semantic", "failed", "图像不可解析，未执行云端核验。", frozen))
             else:
-                from paperpilot.services.provider_config import resolve_credentials
-                from paperpilot.services.credential_vault import scoped
-                runtime=resolve_credentials(conn,admission['profile_id'],admission['profile_version'],temporary_key=temporary_key)
-                with scoped(runtime):
-                    cloud = analyze(admission, images, cloud_checks)
+                cloud = agent_media.analyze(conn, project_id, run_id, admission, images, cloud_checks,
+                    lambda: not stale_reasons(conn, project_id, frozen, admission), temporary_key)
                 findings.extend(cloud["findings"])
                 usage = cloud["usage"]
+                agent_run_id = cloud["agent_run_id"]
         elif not admission:
             findings.append(finding("cloud_review", "unknown", "未授权云端视觉核验；仅执行本地检查。", frozen, "外部调用次数为零。", "not_executed"))
     except Exception as exc:
@@ -256,14 +287,7 @@ def execute(database, storage_root, project_write, project_id, run_id,temporary_
         if findings:
             with conn:
                 jobs.begin(conn)
-                if not conn.execute("SELECT 1 FROM visual_reports WHERE run_id=?", (run_id,)).fetchone():
-                    report_id = uuid.uuid4().hex
-                    statuses = {f["status"] for f in findings}
-                    summary = next((s for s in ("failed", "unknown", "needs_human_review", "warning") if s in statuses), "pass")
-                    conn.execute("INSERT INTO visual_reports VALUES(?,?,?,?,?,?,?,?)", (report_id, run_id, project_id, 1, assets.compact(frozen), summary, assets.compact(["自动检查不能替代人工核验或科学真实性验证。"]), assets.stamp()))
-                    for f in findings:
-                        conn.execute("INSERT INTO visual_findings VALUES(?,?,?,?,?,?,?,?,?)", (uuid.uuid4().hex, report_id, f["check"], f["status"], f["message"], assets.compact(f["location"]), assets.digest(assets.compact(frozen["rule_plan"]).encode()), f["limitations"], f["method"]))
-                    conn.execute("UPDATE visual_check_runs SET status=?,error_code=?,usage_json=?,updated_at=? WHERE id=?", (result_state, error_code, assets.compact(usage), assets.stamp(), run_id))
+                _save_report(conn, project_id, run_id, frozen, findings, usage, result_state, error_code, agent_run_id)
         from paperpilot.services import provider_runtime
         audit_run=conn.execute('SELECT status,error_code,usage_json FROM visual_check_runs WHERE id=?',(run_id,)).fetchone()
         if audit_run:
@@ -354,3 +378,15 @@ def projections_for_files(conn, project_id, files):
         if v:
             projections.append(current(conn, project_id, v["id"], "citation"))
     return projections
+
+
+def agent_reports(conn, scope):
+    records = []
+    for row in conn.execute("SELECT id FROM visual_reports WHERE project_id=? ORDER BY created_at DESC,id LIMIT 12",(scope.project_id,)):
+        view = report(conn, scope.project_id, row[0])
+        if not view["stale"]:
+            records.append({"id":row[0],"version":view["version"],"asset_version_id":view["snapshot"]["asset"]["version_id"],
+                            "summary":view["summary"], "limitations":view["limitations"],
+                            "findings":[{k:f[k] for k in ("check_type","status","message","method")} for f in view["findings"]],
+                            "author_reviews":[{k:e[k] for k in ("id","decision","reason")} for e in view["reviews"]]})
+    return records

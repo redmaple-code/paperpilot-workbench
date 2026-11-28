@@ -22,6 +22,61 @@
 .studio.desktop-outline .structure-workbench button.primary:hover:not(:disabled) { background:#294fc9!important; }
 .studio.desktop-outline .structure-workbench .structure-port { border-color:#8b9bb4; border-radius:50%; }
 .studio.desktop-outline #outline [data-task="nodes"][aria-pressed=true] { color:#294fc9; background:#edf2ff; }
+.studio.desktop-outline #outline:has([data-task="nodes"][aria-pressed=true]) > .ws-subnav { display:none; }
+.desktop-outline { --ws-assistant:clamp(320px, 22vw, 370px); }
+.studio.desktop-outline #workspaceAssistant:not([hidden]) {
+  display:flex;
+  flex-direction:column;
+  padding:14px 16px 16px;
+  border-left:1px solid #dce2ec;
+}
+.studio.desktop-outline #workspaceAssistant[hidden] { display:none!important; }
+.desktop-outline #workspaceAssistant .ws-assistant-heading { flex:none; margin-bottom:8px; padding-bottom:8px; border-bottom:1px solid #dce2ec; }
+.desktop-outline #agentChat { flex:1 1 auto; min-height:0; gap:8px; }
+.desktop-outline #agentChat :is(#agentOtherConversations,#agentRoleLabel,#agentSettingsToggle,#agentScope,#agentTrace,#agentMemoryPanel,#assistLegacy,#agentContextChip,.agent-compose>.agent-field) { display:none; }
+.desktop-outline #agentSettings label:has(#agentScope) { display:none; }
+.desktop-outline #agentRoutes { flex:none; margin-bottom:0; padding-bottom:9px; border-bottom:1px solid #dce2ec; }
+.outline-chat-list-heading { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:5px; font-size:12px; color:#405675; }
+.outline-chat-list-heading button { padding:3px 7px; min-height:28px; }
+.outline-chat-list { display:grid; gap:3px; overflow:auto; max-height:min(26dvh, 140px); }
+.studio.desktop-outline .outline-chat-list .agent-route {
+  display:block; width:100%; min-height:30px; padding:4px 8px; text-align:left;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  border:1px solid transparent; border-radius:5px; background:transparent;
+}
+.studio.desktop-outline .outline-chat-list .agent-route:hover { background:#f3f6fc; }
+.studio.desktop-outline .outline-chat-list .agent-route[aria-pressed="true"] { color:#294fc9; background:#eef3fe; border-color:#dce6fa; }
+.desktop-outline #agentActiveTitle { margin:1px 0; font-size:14px; color:#202938; font-weight:600; }
+.desktop-outline #agentRoleDescription { font-size:12px; margin:0; color:#536482; }
+.desktop-outline #agentThread { flex:1 1 auto; min-height:72px; max-height:none; scrollbar-gutter:stable; }
+.desktop-outline #agentThread:empty::before { content:"还没有消息"; color:#64728a; font-size:12px; padding:8px 2px; }
+.desktop-outline #agentRunStatus:empty { display:none; }
+.desktop-outline #agentRunStatus { margin:0; }
+.desktop-outline .agent-compose { flex:none; padding-top:8px; border-top:1px solid #dce2ec; }
+.studio.desktop-outline #agentInput { min-height:74px; max-height:170px; resize:vertical; border:1px solid #c8d2e4; border-radius:6px; padding:8px; font-size:13px; }
+.desktop-outline .agent-compose-actions { justify-content:flex-end; margin-top:5px; }
+.studio.desktop-outline #agentSend { background:#3458d6!important; border-color:#3458d6!important; border-radius:6px!important; }
+.studio.desktop-outline #agentSend:hover:not(:disabled) { background:#294fc9!important; }
+.desktop-outline #agentSettings { background:#f7f9fd; padding:9px 10px; border-radius:6px; overflow:auto; }
+.desktop-outline #agentChat .agent-card h4 { margin:0 0 6px; }
+.desktop-outline .agent-turn-record { margin-top:8px; color:#486184; }
+.desktop-outline .agent-turn-record summary { font-size:12px; cursor:pointer; }
+.desktop-outline .agent-turn-record ol { margin:6px 0 0; padding-left:18px; font-size:12px; line-height:1.6; }
+.paper-topic-dialog input { display:block; width:100%; margin-bottom:8px; }
+.structure-management { margin-left:auto; font-size:12px; }
+.structure-management>summary { cursor:pointer; color:#405675; padding:5px 0; }
+.structure-management-actions,.structure-manage-active { display:flex; align-items:center; flex-wrap:wrap; gap:7px; margin-top:8px; }
+.structure-management-actions>label,.structure-management-actions>.structure-manage-active { width:100%; }
+.structure-management-actions label select { margin-left:6px; }
+.structure-management-actions button,.structure-review button { padding:6px 9px; font-size:12px; }
+.structure-review { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:13px; color:#244aa9; }
+.structure-review p { margin:4px 0 0; font-size:12px; }
+.structure-review details { flex-basis:100%; font-size:12px; color:#405675; }
+.structure-review details summary { cursor:pointer; }
+.structure-review details ul { padding-left:20px; margin:6px 0; }
+.structure-status:empty { display:none; }
+.structure-toolbar:has(.structure-management:not([open])) { padding-bottom:0; border-bottom:0; margin-bottom:8px; }
+.structure-manual>label { display:grid !important; gap:4px; }
 
 .structure-workbench { color:var(--ink,#202938); container:structure-workbench / inline-size; min-width:0; }
 .structure-toolbar,.structure-entry,.structure-file-actions,.structure-context-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }

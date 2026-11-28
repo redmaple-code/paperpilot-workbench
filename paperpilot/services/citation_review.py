@@ -16,6 +16,11 @@ digest = citation_rules.digest
 stamp = citation_support._now
 
 
+from paperpilot.services import agent_module_tasks
+
+MODULE_TASK = agent_module_tasks.ModuleTask("compare", "引用逐项语义审阅", "citation", "late_result_discarded")
+
+
 def initialize_schema(conn):
     citation_rules.initialize_schema(conn)
     conn.executescript('''
@@ -220,6 +225,34 @@ def apply_details(report,response):
     return citation_rules.enforce_limits(report)
 
 
+def _complete_item(conn, pid, row, item, response):
+    task_id = row["id"]
+    report = json.loads(item["report_json"])
+    scope = json.loads(row["snapshot_json"])["source_scope"]
+    result=citation_semantic.apply_response(report,response.get('content',''),model=json.loads(row['provider_json'])['model'],allowed_source_ids=scope)
+    result=apply_details(result,response.get('content',''))
+    expected={c['id'] for c in result['claims']}
+    returned={f.get('claim_id') for f in citation_semantic._decode_response(response.get('content',''))['findings'] if isinstance(f,dict)}
+    if not expected.issubset(returned):
+        raise ProjectServiceError(409,'citation_unverifiable_response','响应未覆盖指定论断，本项保持未完成。')
+    conn.execute("UPDATE citation_review_items SET status='completed',result_json=?,error_code='' WHERE task_id=? AND claim_id=?",(compact(result),task_id,item['claim_id']))
+    agent_module_tasks.link_output(conn, response["agent_run_id"], item["claim_id"])
+    remaining=conn.execute("SELECT 1 FROM citation_review_items WHERE task_id=? AND status!='completed'",(task_id,)).fetchone()
+    conn.execute('UPDATE citation_review_tasks SET status=?,updated_at=? WHERE id=?',('queued' if remaining else 'completed',stamp(),task_id))
+
+
+def recover_item(conn, pid, task, data):
+    task_id, claim_id = task["scope"]["task_id"], task["scope"]["claim_id"]
+    conn.execute("BEGIN IMMEDIATE")
+    row = row_for(conn, pid, task_id)
+    item = conn.execute("SELECT * FROM citation_review_items WHERE task_id=? AND claim_id=?", (task_id,claim_id)).fetchone()
+    if (not item or row["status"] not in {"running","partial","queued"} or not fresh(conn,row)
+            or row["fingerprint"] != task["scope"]["fingerprint"] or item["attempt"] != data["attempt"]
+            or item["status"] not in {"running","interrupted","failed"}):
+        raise ProjectServiceError(409, "citation_task_stale", "论断、授权或核验轮次已变化。")
+    _complete_item(conn, pid, row, item, agent_module_tasks.recovery_receipt(conn, task, pid))
+
+
 def step(conn,pid,task_id,payload,call):
     row=row_for(conn,pid,task_id)
     if row['status'] not in {'queued','running'}:return read(conn,pid,task_id)
@@ -248,25 +281,17 @@ def step(conn,pid,task_id,payload,call):
         current=row_for(conn,pid,task_id)
         return current['status']=='running' and fresh(conn,current) and conn.execute('SELECT attempt FROM citation_review_items WHERE task_id=? AND claim_id=?',(task_id,item['claim_id'])).fetchone()['attempt']==attempt
     try:
-        response=provider_runtime.execute_call(conn,pid,f'{task_id}:{item["claim_id"]}:{attempt}',json.loads(row['provider_json']),
+        response=agent_module_tasks.text_turn(MODULE_TASK, conn,pid,f'{task_id}:{item["claim_id"]}:{attempt}',json.loads(row['provider_json']),
             'citation_compare',prompt,max_tokens=positive_env('PWA_AI_MAX_OUTPUT_TOKENS',4000),max_job_tokens=positive_env('PWA_AI_MAX_JOB_TOKENS',16000),
-            temporary_key=payload.get('temporary_key') or None,call=call,scope={'task_id':task_id,'claim_id':item['claim_id'],'fingerprint':row['fingerprint']},guard=guard)
+            temporary_key=payload.get('temporary_key') or None,call=call,scope={'task_id':task_id,'claim_id':item['claim_id'],'fingerprint':row['fingerprint']},guard=guard,owner_input={'attempt':attempt})
         if not response.get('ok'):raise ProjectServiceError(409,response.get('error_code','provider_failed'),'本项未完成，已保存先前结果；恢复前请核对可能费用。')
-        result=citation_semantic.apply_response(report,response.get('content',''),model=json.loads(row['provider_json'])['model'],allowed_source_ids=scope)
-        result=apply_details(result,response.get('content',''))
-        expected={c['id'] for c in result['claims']}
-        returned={f.get('claim_id') for f in citation_semantic._decode_response(response.get('content',''))['findings'] if isinstance(f,dict)}
-        if not expected.issubset(returned):
-            raise ProjectServiceError(409,'citation_unverifiable_response','响应未覆盖指定论断，本项保持未完成。')
         with conn:
             conn.execute('BEGIN IMMEDIATE')
             if not guard():
                 changed=conn.execute("UPDATE citation_review_items SET status='interrupted',error_code='late_result_discarded' WHERE task_id=? AND claim_id=? AND attempt=?",(task_id,item['claim_id'],attempt))
                 if changed.rowcount and row_for(conn,pid,task_id)['status']=='running':conn.execute("UPDATE citation_review_tasks SET status='partial' WHERE id=?",(task_id,))
             else:
-                conn.execute("UPDATE citation_review_items SET status='completed',result_json=?,error_code='' WHERE task_id=? AND claim_id=?",(compact(result),task_id,item['claim_id']))
-                remaining=conn.execute("SELECT 1 FROM citation_review_items WHERE task_id=? AND status!='completed'",(task_id,)).fetchone()
-                conn.execute('UPDATE citation_review_tasks SET status=?,updated_at=? WHERE id=?',('queued' if remaining else 'completed',stamp(),task_id))
+                _complete_item(conn, pid, row, item, response)
     except (ProjectServiceError,ValueError,TypeError,KeyError) as exc:
         with conn:
             changed=conn.execute("UPDATE citation_review_items SET status='failed',error_code=? WHERE task_id=? AND claim_id=? AND attempt=? AND status='running'",(exc.code if isinstance(exc,ProjectServiceError) else 'provider_response_invalid',task_id,item['claim_id'],attempt))
@@ -332,3 +357,22 @@ def disposition(conn,pid,task_id,claim_id,payload):
             raise ProjectServiceError(422,'citation_claim_type_required','请明确指定修正后的论断类型；仍需新预览核验。')
         conn.execute('INSERT INTO citation_review_events VALUES(?,?,?,?,?,?,?)',(task_id,payload['request_id'],claim_id,payload['action'],key,compact(payload),stamp()))
     return {'ok':True,'evidence_status_unchanged':True,'new_preview_required':payload['action']=='correct_type','automatic_write':False}
+
+def agent_reviews(conn, scope):
+    rows = conn.execute("""SELECT * FROM citation_review_tasks WHERE project_id=? AND status IN ('completed','partial')
+                           ORDER BY updated_at DESC,id LIMIT 8""", (scope.project_id,))
+    records = []
+    for row in rows:
+        if not fresh(conn, row):
+            continue
+        facts = []
+        for item in conn.execute("""SELECT claim_id,result_json FROM citation_review_items
+                                    WHERE task_id=? AND status='completed' ORDER BY sequence""", (row["id"],)):
+            report, revoked = filtered_item(conn, scope.project_id, json.loads(item["result_json"]))
+            if not revoked:
+                facts.extend({"claim_id":item["claim_id"], "target_path":claim.get("target_path"),
+                              "status":claim.get("semantic_review", {}).get("status"), "support":claim.get("support_status")}
+                             for claim in report.get("claims", []))
+        if facts:
+            records.append({"id":row["id"], "version":row["fingerprint"], "status":row["status"], "findings":facts})
+    return records

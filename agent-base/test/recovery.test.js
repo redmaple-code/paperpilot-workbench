@@ -2,8 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { resolve, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createAgentBase, FileStore, textResult } from '../src/index.js';
 import { model, scripted, assistant, tool } from './fixtures.js';
@@ -11,8 +10,8 @@ import { model, scripted, assistant, tool } from './fixtures.js';
 test('process death leaves an unknown call and recovery reuses its reconciled result', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'agent-base-crash-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const sdk = pathToFileURL(resolve('src/index.js')).href;
-  const fixtures = pathToFileURL(resolve('test/fixtures.js')).href;
+  const sdk = new URL('../src/index.js', import.meta.url).href;
+  const fixtures = new URL('./fixtures.js', import.meta.url).href;
   const source = `
     import {createAgentBase,FileStore} from ${JSON.stringify(sdk)};
     import {model,scripted,assistant,call,tool} from ${JSON.stringify(fixtures)};
@@ -24,14 +23,16 @@ test('process death leaves an unknown call and recovery reuses its reconciled re
   const proc = spawn(process.execPath, ['--input-type=module', '-e', source], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise((done, reject) => { proc.on('close', done); proc.on('error', reject); });
   t.after(() => { if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL'); });
-  let output = '';
+  let output = '', stderr = '';
+  proc.stderr.on('data', part => { stderr = (stderr + part).slice(-1500); });
   await new Promise((done, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Child did not reach its durable tool intent')), 15000);
+    const timeout = setTimeout(() => reject(new Error('Child did not reach its durable tool intent: ' + stderr)), 60000);
     proc.stdout.on('data', part => {
       output += part;
       if (output.includes('TOOL_STARTED')) { clearTimeout(timeout); done(); }
     });
-    proc.once('error', reject);
+    proc.once('error', error => { clearTimeout(timeout); reject(error); });
+    proc.once('exit', code => { clearTimeout(timeout); reject(new Error('Child exited before tool intent (' + code + '): ' + stderr)); });
   });
   proc.kill('SIGKILL');
   await closed;

@@ -119,20 +119,23 @@ def warm_workers():
 
 
 def execute(state, ctx, ledger, invoke_model, *, task_id='', checkpoint=None):
-    from paperpilot.services import agent_runtime, innovation_points, scholar_workspace
+    from paperpilot.services import agent_runtime, agent_task_profiles, agent_policies
     conn = ctx.limits['conn']
     node = shutil.which('node')
     if not node or not WORKER.exists():
         raise ExecutionStopped('agent_runtime_unavailable', '红枫运行环境不可用，请检查 Node 与 agent-base 安装。')
     system = agent_runtime.SYSTEM_PROMPT + '\n' + (state.get('agent_identity') or {}).get('role', '')
     system += '\n使用paper_tools查找完整能力目录。授权内可委派专项子任务，最终由你汇总成果及未解决问题。'
-    if state.get('research_profile') == 'scholar_apprentice':
-        system += '\n' + scholar_workspace.POLICY
-    tools = [t for t in agent_tools.REGISTRY.values() if not task_id or t.name != 'delegate_agent']
-    if state.get('research_profile') != 'scholar_apprentice':
-        tools = [t for t in tools if t.name != 'scholar_research']
-    if state.get('_result_grouping'):
-        tools = [t for t in tools if t.name == 'group_result_library']
+    policies = agent_policies.active(state)
+    for policy in policies:
+        if policy.prompt:
+            system += "\n" + policy.prompt(state)
+    names = agent_policies.tool_names(state, agent_tools.REGISTRY)
+    tools = [agent_tools.REGISTRY[name] for name in names if not task_id or name != 'delegate_agent']
+    profiles = agent_task_profiles.for_state(state)
+    for key in profiles:
+        system += '\n' + agent_task_profiles.PROFILES[key].prompt
+    tools = [tool for tool in tools if agent_task_profiles.tool_allowed(profiles, tool.name)]
     saved_node = state.get('redmaple')
     reconciliations = {}
     if saved_node:
@@ -170,18 +173,22 @@ def execute(state, ctx, ledger, invoke_model, *, task_id='', checkpoint=None):
                                       'model':json.loads(ledger.row()['provider_json']).get('model','paper-agent'),
                                       'usage':{'totalTokens':response.get('usage',{}).get('total_tokens',1),'cost':{'total':0}},
                                       'stopReason':'toolUse' if response.get('tool_calls') else 'stop','timestamp':0}
-    active = ['business_context', 'propose_business', 'read_stage', 'write_draft',
-              'scholar_research' if state.get('research_profile') == 'scholar_apprentice' else 'business_search',
-              'paper_tools' if task_id else 'delegate_agent']
+    active = ['paper_tools' if task_id else 'delegate_agent', 'business_context', 'propose_business',
+              'read_stage', 'write_draft',
+              'business_search']
+    if not state.get('agent_identity'):
+        intent = 'writing' if agent_runtime._writing_intent(state.get('instruction', '')) else 'research'
+        active = [schema['function']['name'] for schema in agent_tools.tool_schemas(intent)] + active
+        active = list(dict.fromkeys(active))
     if any(word in agent_runtime._task_text(state) for word in ('数据', '算例', '图表', '剖面', 'CSV', 'TSV')):
         active.insert(0, 'prepare_result')
-    if innovation_points.discussion_requested(state.get('instruction', '')):
-        active.insert(0, 'propose_innovation')
-    if state.get('_result_grouping'):
-        active = ['group_result_library']
+    profile_tools = [name for record in profiles.values() for name in record['tools']]
+    active = list(dict.fromkeys([*profile_tools, *active]))
+    for policy in policies:
+        active = list(policy.allowed(state)) if policy.allowed else [*policy.private, *active]
     capacity=max(1,min(8,int(ctx.limits.get('max_tools',8))))
     declarations=[dict(name=t.name,description=t.description,parameters=t.parameters) for t in tools]
-    if capacity<3:
+    if capacity < 3 or len(profile_tools) > capacity - 2:
         declarations=[dict(name='paper_tool',description='调用论文工具。name选择具体能力，arguments填写该工具所需参数。先用paper_tools查询用途与入口。',host_dispatch=True,
                            parameters={'type':'object','properties':{'name':{'type':'string','enum':[t.name for t in tools]},'arguments':{'type':'object'}},'required':['name','arguments']})]
     config = dict(model=json.loads(ledger.row()['provider_json']).get('model', 'paper-agent'), system=system,
@@ -190,10 +197,66 @@ def execute(state, ctx, ledger, invoke_model, *, task_id='', checkpoint=None):
                   instruction=agent_runtime._task_text(state) + '\n' + state.get('material_text', '') +
                     '\n已批准长期记忆\n' + conversations.compact(state.get('memory_items') or []),
                   requestId=task_id or ctx.run_id, maxTools=capacity,
+                  finishOnToolResult=not state.get('agent_identity'),
                   activeTools=[name for name in active if any(t.name == name for t in tools)][:capacity-2] if capacity>=3 else [],
                   limits=dict(modelCalls=ledger.limits['model_calls'], toolCalls=ledger.limits['tool_calls'],
                               tokens=ledger.limits['tokens'], seconds=max(1, ledger.remaining_seconds())),
                   tools=declarations)
+    def handle(kind, payload):
+        if kind == 'checkpoint':
+            state['redmaple'] = payload['state']
+            if checkpoint:
+                checkpoint(state)
+            else:
+                step = conn.execute('SELECT COALESCE(MAX(superstep),-1)+1 FROM agent_checkpoints WHERE run_id=?', (ctx.run_id,)).fetchone()[0]
+                agent_runtime._checkpoint(conn, ctx.run_id, state, step, 'redmaple')
+            result = {'ok': True}
+        elif kind == 'model':
+            result = invoke_model(payload['messages'], 'redmaple:' + payload['key'], payload.get('tools'))
+        elif kind == 'tool':
+            next_model=(state.get('redmaple') or {}).get('runs',{}).get(task_id or ctx.run_id,{}).get('nextModel',0)
+            current = dict(state, _supersteps=next_model, _task_id=task_id,
+                           tool_calls=[{'id': payload['id'], 'function': {'name': payload['name'], 'arguments': payload['args']}}])
+            delta, _ = agent_runtime._node_act(current, ctx)
+            for name in ('candidates', 'steps', 'knowledge'):
+                state.setdefault(name, []).extend(delta.get(name) or [])
+            raw = delta['messages'][-1]['content']
+            try:
+                result = json.loads(raw)
+            except json.JSONDecodeError:
+                result = {'ok':True,'data':{'preview':raw},'truncated':True}
+        elif kind == 'steering':
+            result = {'items': []}
+            if not task_id:
+                rows = conn.execute("SELECT * FROM agent_steering WHERE run_id=? AND status='queued' ORDER BY created_at,id", (ctx.run_id,)).fetchall()
+                result['items'] = [{'id':row['id'],'text':row['text']} for row in rows]
+        elif kind == 'steering_ack':
+            with conn:
+                for identity in payload.get('ids') or []:
+                    conn.execute("UPDATE agent_steering SET status='received' WHERE id=? AND run_id=?", (identity,ctx.run_id))
+            ctx.log('steering_received', {'count':len(payload.get('ids') or [])})
+            result={'ok':True}
+        elif kind == 'complete':
+            state['final'] = agent_runtime._extract_final(payload.get('text', '')) or {'text': payload.get('text', '')}
+            finalized, _ = agent_runtime._node_finalize(state,ctx)
+            state['candidates'] = finalized['candidates']
+            state['_stop'] = 'final' if payload['status'] == 'succeeded' else payload.get('errorCode') or payload['status']
+            if payload.get('errorMessage'):
+                state['final']['error'] = payload['errorMessage']
+            result = {'ok': True}
+        else:
+            raise ExecutionStopped('agent_protocol_failed', '红枫返回了未知事件，已有结果保留。')
+        return result
+
+    drive(config, ledger, handle)
+    return state
+
+
+def drive(config, ledger, handle):
+    """Run the same Pi worker protocol for conversations and bounded module turns."""
+    node = shutil.which('node')
+    if not node or not WORKER.is_file():
+        raise ExecutionStopped('agent_runtime_unavailable', '红枫运行环境不可用。')
     process, output = _worker(node)
     completed = False
     def reply(message, result):
@@ -215,52 +278,10 @@ def execute(state, ctx, ledger, invoke_model, *, task_id='', checkpoint=None):
                 continue
             if kind == 'fatal':
                 raise ExecutionStopped(payload.get('code', 'agent_runtime_failed'), payload.get('message', '红枫运行未完成。'))
-            if kind == 'checkpoint':
-                state['redmaple'] = payload['state']
-                if checkpoint:
-                    checkpoint(state)
-                else:
-                    step = conn.execute('SELECT COALESCE(MAX(superstep),-1)+1 FROM agent_checkpoints WHERE run_id=?', (ctx.run_id,)).fetchone()[0]
-                    agent_runtime._checkpoint(conn, ctx.run_id, state, step, 'redmaple')
-                result = {'ok': True}
-            elif kind == 'model':
-                result = invoke_model(payload['messages'], 'redmaple:' + payload['key'], payload.get('tools'))
-            elif kind == 'tool':
-                next_model=(state.get('redmaple') or {}).get('runs',{}).get(task_id or ctx.run_id,{}).get('nextModel',0)
-                current = dict(state, _supersteps=next_model, _task_id=task_id,
-                               tool_calls=[{'id': payload['id'], 'function': {'name': payload['name'], 'arguments': payload['args']}}])
-                delta, _ = agent_runtime._node_act(current, ctx)
-                for name in ('candidates', 'steps', 'knowledge'):
-                    state.setdefault(name, []).extend(delta.get(name) or [])
-                raw = delta['messages'][-1]['content']
-                try:
-                    result = json.loads(raw)
-                except json.JSONDecodeError:
-                    result = {'ok':True,'data':{'preview':raw},'truncated':True}
-            elif kind == 'steering':
-                result = {'items': []}
-                if not task_id:
-                    rows = conn.execute("SELECT * FROM agent_steering WHERE run_id=? AND status='queued' ORDER BY created_at,id", (ctx.run_id,)).fetchall()
-                    result['items'] = [{'id':row['id'],'text':row['text']} for row in rows]
-            elif kind == 'steering_ack':
-                with conn:
-                    for identity in payload.get('ids') or []:
-                        conn.execute("UPDATE agent_steering SET status='received' WHERE id=? AND run_id=?", (identity,ctx.run_id))
-                ctx.log('steering_received', {'count':len(payload.get('ids') or [])})
-                result={'ok':True}
-            elif kind == 'complete':
-                state['final'] = agent_runtime._extract_final(payload.get('text', '')) or {'text': payload.get('text', '')}
-                finalized, _ = agent_runtime._node_finalize(state,ctx)
-                state['candidates'] = finalized['candidates']
-                state['_stop'] = 'final' if payload['status'] == 'succeeded' else payload.get('errorCode') or payload['status']
-                if payload.get('errorMessage'):
-                    state['final']['error'] = payload['errorMessage']
-                reply(message, {'ok': True})
+            reply(message, handle(kind, payload))
+            if kind == 'complete':
                 completed = True
-                return state
-            else:
-                raise ExecutionStopped('agent_protocol_failed', '红枫返回了未知事件，已有结果保留。')
-            reply(message, result)
+                return payload
     finally:
         # Wait for close() to finish before a different host turn can claim this worker.
         if completed:
@@ -277,8 +298,7 @@ def execute(state, ctx, ledger, invoke_model, *, task_id='', checkpoint=None):
 
 
 def delegate(args, state, ctx, ledger, invoke_model):
-    from paperpilot.services import agent_runtime, workflow
-    from paperpilot.services.plan_state import plan_from_snapshot
+    from paperpilot.services import agent_policies, agent_task_profiles
     from paperpilot.services.agent_graph import RunContext
     conn, pid = ctx.limits['conn'], ctx.project_id
     task_id = uuid.uuid4().hex
@@ -286,15 +306,20 @@ def delegate(args, state, ctx, ledger, invoke_model):
     workspace = conversations.workspace(conn, pid)
     topic = next((i for i in workspace['children'] if i['module_key'] == key), None)
     cid = topic['id'] if topic else ctx.limits['conversation_id']
-    child = {k: v for k, v in state.items() if k in ('stage_id', 'stage_fields', 'target', 'material_text', 'memory_items')}
+    child = {k: state[k] for k in ('stage_id', 'stage_fields', 'target', 'memory_items') if k in state}
     child.update(goal=instruction, instruction=instruction, agent_identity=conversations.identity(topic or {}),
-                 messages=[], candidates=[], steps=[], knowledge=[], research_profile=state.get('research_profile', '') if key == 'research' else '')
-    if key == 'research':
-        child['research_profile'] = 'scholar_apprentice'
-    if child['agent_identity'].get('stage_id'):
-        child['stage_id'] = child['agent_identity']['stage_id']
-        plan = plan_from_snapshot(workflow.current_snapshot(conn,pid))
-        child['stage_fields'] = next(stage['fields'] for stage in plan['stages'] if stage['id']==child['stage_id'])
+                 messages=[], candidates=[], steps=[], knowledge=[], material_text=state.get('delegate_material', ''),
+                 run_policies=[], task_profiles={})
+    for policy in agent_policies.active(state):
+        if policy.delegate and policy.delegate(key, state):
+            child['run_policies'].append(policy.key)
+            child.update({name: state[name] for name in policy.state_keys if name in state})
+    bindings = agent_task_profiles.for_state(state)
+    child['parent_tools'] = [name for name in agent_policies.tool_names(state, agent_tools.REGISTRY)
+                             if agent_task_profiles.tool_allowed(bindings, name)]
+    stage = child['agent_identity'].get('stage_id')
+    if stage and stage != child['stage_id']:
+        child.update(stage_id=stage, stage_fields={})
     child_ctx = RunContext(run_id=ctx.run_id, project_id=pid, stage_id=child['stage_id'], limits=ctx.limits,
                            emit=lambda kind,payload:ctx.log(kind,payload))
     with conn:

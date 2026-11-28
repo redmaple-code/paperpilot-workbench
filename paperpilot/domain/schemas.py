@@ -407,6 +407,7 @@ class AIContextPreviewIn(BaseModel):
     content: str | None = Field(default=None, max_length=200000)
     selection: str = Field(default="", max_length=100000)
     context_source_ids: list[str] = Field(default_factory=list, max_length=100)
+    outline_node_ids: list[str] = Field(default_factory=list, max_length=20)
     model: str | None = Field(default=None, max_length=160)
 
 
@@ -478,6 +479,7 @@ class ContinuationIn(BaseModel):
     subgoals: list[ContinuationSubgoal] = Field(default_factory=list, max_length=20)
     outline_node_id: str = Field(default="", max_length=120)
     outline_version: int | None = Field(default=None, ge=1)
+    scope_outline_context: bool = False
     context_version: str | None = Field(default=None, max_length=128)
     model: str | None = Field(default=None, max_length=160)
     hard_budget_tokens: int | None = Field(default=None, ge=1)
@@ -545,6 +547,9 @@ class CopyIn(BaseModel):
     source_project_id: str
     resource_type: str
     resource_id: str
+    request_id: str = Field(default="", max_length=128)
+    base_version: int | None = Field(default=None, ge=1)
+    source_project_revision: int | None = Field(default=None, ge=1)
 
 
 class LogicIn(BaseModel):

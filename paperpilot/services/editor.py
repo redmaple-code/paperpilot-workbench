@@ -26,6 +26,7 @@ def save(
     content: str,
     base_version: int | None,
     request_id: str | None,
+    *, source: str = "editor_save",
 ) -> dict[str, Any]:
     request_id = str(request_id or "").strip()
     if not request_id:
@@ -52,7 +53,7 @@ def save(
 
     result = save_content(
         conn, project_id, "file", path, content,
-        expected_version=base_version, source="editor_save",
+        expected_version=base_version, source=source,
     )
     response = {"ok": True, "path": path, **result}
     conn.execute(
@@ -65,6 +66,39 @@ def save(
         (project_id, path, int(base_version or 0), content),
     )
     return response
+
+
+def apply_agent_draft(conn, project_id, card, decision):
+    """Apply exactly the reviewed text to a versioned file in the caller's decision transaction."""
+    target = card['target']
+    application = decision['application']
+    path = decision['file_path']
+    row = conn.execute('SELECT content FROM files WHERE project_id=? AND path=?', (project_id, path)).fetchone()
+    if not row or _hash(row['content']) != decision['target_hash']:
+        raise ProjectServiceError(409, 'target_changed', '文件已变化，请比较当前内容后再采纳。')
+    start, end = application['start'], application['end']
+    if not application['relocated']:
+        expected_start = target.get('selection_start', 0)
+        expected_end = target.get('selection_end', expected_start) if application['mode'] == 'replace' else expected_start
+        if target.get('file_hash') != decision['target_hash'] or (start, end) != (expected_start, expected_end):
+            raise ProjectServiceError(409, 'target_changed', '目标与原选区已变化，请重新核对插入位置。')
+    # Browser selection offsets count UTF-16 code units. Refuse a range that splits a character.
+    original = row['content'].encode('utf-16-le')
+    if not 0 <= start <= end <= len(original) // 2 or application['mode'] == 'insert' and start != end:
+        raise ProjectServiceError(422, 'invalid_selection', '指定范围超出文件或插入位置无效。')
+    try:
+        content = original[:2*start].decode('utf-16-le') + card['text'] + original[2*end:].decode('utf-16-le')
+    except UnicodeDecodeError as exc:
+        raise ProjectServiceError(422, 'invalid_selection', '选区须在完整字符之间。') from exc
+    version = application['base_version']
+    request_id = 'agent-draft:' + _hash(_json([card['id'], application['request_id']]))
+    result = save(conn, project_id, path, content, version, request_id, source='candidate_apply')
+    mode = conn.execute("SELECT id FROM human_revision_modes WHERE project_id=? AND status='active'", (project_id,)).fetchone()
+    if mode and not result['unchanged']:
+        from paperpilot.services.human_revision import record_event
+        record_event(conn, project_id, mode_id=mode['id'], action_type='candidate_apply', scope={'kind':'file', 'path':path},
+                     base_file_versions={path:version}, status='checkpoint', request_id=request_id, candidate_id=card['id'])
+    return {'path':path, 'base_version':version, 'version':result['version'], 'content_hash':_hash(content)}
 
 
 def _now() -> str:

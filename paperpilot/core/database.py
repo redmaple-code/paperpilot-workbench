@@ -133,6 +133,11 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
           PRIMARY KEY(project_id, version), UNIQUE(project_id, request_id),
           FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
         );
+        CREATE TABLE IF NOT EXISTS resource_copy_requests (
+          project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          request_id TEXT NOT NULL, input_json TEXT NOT NULL, result_json TEXT NOT NULL,
+          PRIMARY KEY(project_id,request_id)
+        );
         CREATE TABLE IF NOT EXISTS outline_command_requests (
           project_id TEXT NOT NULL, request_id TEXT NOT NULL, operation TEXT NOT NULL,
           payload_hash TEXT NOT NULL, result_json TEXT NOT NULL, created_at TEXT NOT NULL,

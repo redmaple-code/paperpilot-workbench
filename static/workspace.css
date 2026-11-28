@@ -535,3 +535,23 @@ body.studio {
 .studio .ws-disclosure > label { display: grid; gap: 8px; max-width: 720px; margin: 16px 0; }
 .studio #visualReplacementOptions > label { display: grid; gap: 8px; margin: 16px 0; max-width: 300px; }
 .studio #visualReplacementOptions input { width: 100%; border-radius: 6px; }
+
+.studio.standalone-module .shell { grid-template-columns: minmax(0, 1fr); }
+.studio.standalone-module :is(.sidebar, #wfProgress, .head-actions, .ws-mobile-toggle),
+.studio.standalone-module:not(.desktop-outline) :is(.ws-assist-toggle, .ws-assistant),
+.studio.standalone-module:not(.desktop-outline) .ws-center > :is(.panel, .ws-view) > .ws-subnav { display: none; }
+.studio.standalone-module[data-module-id="model"] #workspace-settings > .ws-subnav { display: flex; }
+.studio.standalone-module[data-module-id="model"] #workspace-settings > .ws-subnav > :not([data-task="models"], [data-task="images"]) { display: none; }
+.studio.standalone-module .ws-location-bar { flex-wrap: wrap; }
+.studio.standalone-module #workspaceViewHint { display: none; }
+.studio .ws-module-links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-inline-start: auto; }
+.studio .ws-module-links a { color: var(--ink); padding-block: 8px; }
+.studio.standalone-module .ws-main-writing-tool { flex: none; padding: 20px; border-top: 1px solid var(--line); }
+.studio.standalone-module #write:has(.ws-main-writing-tool) { height: auto; overflow: visible; }
+.studio.standalone-module #write:has(.ws-main-writing-tool) #editor { flex: none; min-height: 300px; }
+.studio.standalone-module #workspace-paper-library .ws-paper-switcher { max-width: 800px; margin-bottom: 16px; }
+.studio.standalone-module #workspace-paper-library .ws-paper-picker #projects { max-height: min(50dvh, 560px); }
+.studio.standalone-module #workspace-agent-settings .agent-chat { max-width: 960px; margin-inline: auto; }
+.studio.standalone-module #workspace-agent-settings .agent-thread { max-height: 280px; overflow-y: auto; }
+.studio.standalone-module #workspace-agent-settings #agentSettings { max-height: none; }
+.studio.standalone-module .manuscript-import-page { width: 100%; max-width: none; max-height: none; box-sizing: border-box; margin: 0; }

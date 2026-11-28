@@ -12,8 +12,18 @@ from paperpilot.services.candidate_validation import validate_candidate
 from paperpilot.services.human_revision import active_mode, record_event, update_event_status
 from paperpilot.services.project_errors import ProjectServiceError
 from paperpilot.services.workflow import append_snapshot, current_snapshot
-from paperpilot.services.context import style_context_current
-from paperpilot.services.context import context_snapshot_current
+from paperpilot.services.corpus_lifecycle import writing_source_conflicts
+from paperpilot.services.context import context_snapshot_current, scoped_materials_current, style_context_current
+
+
+def writing_task(action):
+    from paperpilot.services.agent_module_tasks import ModuleTask
+    if action in ('companion', 'follow', 'follow_write', 'continue'):
+        key = 'follow' if action == 'follow_write' else action
+    else:
+        key = 'manuscript' if action in ('write', 'outline') else 'modify'
+    labels = {'manuscript':'正文草稿','companion':'自动伴写','follow':'跟写候选','continue':'续写候选','modify':'指定修改'}
+    return ModuleTask(key, labels[key], 'paper')
 
 
 def timestamp() -> str:
@@ -43,6 +53,29 @@ def _decode_job(row: sqlite3.Row) -> dict[str, Any]:
     ):
         job[output] = json.loads(job.pop(field) or "{}")
     return job
+
+
+def _candidate_materials_current(conn, project_id, manifest):
+    if not style_context_current(conn, project_id, manifest):
+        return False
+    current = scoped_materials_current(conn, project_id, manifest)
+    if current is not None:
+        return current
+    # Older candidates used the saved project revision as their review baseline.
+    revision = next((item["version"] for item in manifest if item.get("kind") == "project_revision"), None)
+    row = conn.execute("SELECT project_revision FROM projects WHERE id=?", (project_id,)).fetchone()
+    return revision is None or bool(row and int(revision) == row["project_revision"])
+
+
+def _candidate_module_usage(conn, project_id, manifest, artifact, run_id):
+    from paperpilot.services import agent_module_context
+    used = {}
+    if run_id:
+        agent_module_context.run_input(conn, project_id, run_id)
+        used = agent_module_context.review_artifact(conn, project_id, artifact, run_id=run_id)
+    if not run_id or not any(item.get("kind") == "agent_module_context" for item in manifest):
+        used.update(agent_module_context.snapshot_usage(conn, project_id, manifest))
+    return used
 
 
 def candidate_payload(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
@@ -89,19 +122,18 @@ def candidate_payload(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, A
         (candidate.get("context_snapshot_id"),),
     ).fetchone()
     manifest_items = json.loads(snapshot["source_manifest_json"]) if snapshot else []
-    from paperpilot.services import innovation_points
-    if not innovation_points.references_current(conn, candidate['project_id'], innovation_points.manifest_references(manifest_items)):
-        stale = True
-    if not style_context_current(conn, candidate['project_id'], manifest_items):
-        stale = True
     revision_item = next((item for item in manifest_items if item.get("kind") == "project_revision"), {})
+    project_id = candidate["project_id"]
+    candidate["agent_run_id"] = job_scope.get("agent_run_id")
+    candidate["source_conflicts"] = writing_source_conflicts(conn, project_id, manifest_items)
+    artifact = ("writing_candidate", candidate["id"], candidate["context_version"])
+    try:
+        _candidate_module_usage(conn, project_id, manifest_items, artifact, candidate["agent_run_id"])
+    except ProjectServiceError:
+        stale = True
     candidate["context_sources"] = [item for item in manifest_items if item.get("kind") != "project_revision"]
     candidate["context_revision"] = revision_item.get("version")
-    current_project = conn.execute(
-        "SELECT project_revision FROM projects WHERE id=?", (candidate["project_id"],)
-    ).fetchone()
-    if current_project and int(revision_item.get("version", current_project["project_revision"])) != int(current_project["project_revision"]):
-        stale = True
+    stale = stale or bool(candidate["source_conflicts"]) or not _candidate_materials_current(conn, project_id, manifest_items)
     candidate["stale"] = stale
     if job_scope.get('continuation_batch_id'):
         batch = conn.execute('SELECT budget_json FROM continuation_batches WHERE id=? AND project_id=?',(job_scope['continuation_batch_id'],candidate['project_id'])).fetchone()
@@ -210,6 +242,7 @@ def create_job(
         raise ProjectServiceError(429, "job_rate_limited", "AI 任务达到本地并发或频率上限，请等待后重试。")
     context_id = uuid.uuid4().hex
     job_id = uuid.uuid4().hex
+    scope['agent_run_id'] = writing_task(action).run_id(project_id, request_id)
     stamp = timestamp()
     from paperpilot.services.tex_runtime import current_owner
     try:
@@ -257,6 +290,8 @@ def complete_job(
     patches: list[dict[str, str]],
     usage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     row = conn.execute("SELECT * FROM ai_jobs WHERE id=?", (job_id,)).fetchone()
     if not row:
         raise ProjectServiceError(404, "job_missing", "AI 任务不存在。")
@@ -283,23 +318,24 @@ def complete_job(
     context_row = conn.execute("SELECT context_version,source_manifest_json FROM context_snapshots WHERE id=?", (row["context_snapshot_id"],)).fetchone()
     stamp = timestamp()
     manifest_items = json.loads(context_row["source_manifest_json"] or "[]") if context_row else []
-    from paperpilot.services import innovation_points
-    innovation_refs = innovation_points.manifest_references(manifest_items)
-    revision_item = next((item for item in manifest_items if item.get("kind") == "project_revision"), {})
-    project_revision = conn.execute(
-        "SELECT project_revision FROM projects WHERE id=?", (row["project_id"],)
-    ).fetchone()
+    from paperpilot.services import agent_module_context
+    project_id = row["project_id"]
+    base_versions = json.loads(row["base_file_versions_json"] or "{}")
     stale = any(
-        current_version(conn, row["project_id"], item["kind"], item["path"]) != int(
-            json.loads(row["base_file_versions_json"] or "{}").get("__outline__" if item["kind"] == "outline" else item["path"], 0)
-        )
+        current_version(conn, project_id, item["kind"], item["path"]) !=
+        int(base_versions.get("__outline__" if item["kind"] == "outline" else item["path"], 0))
         for item in patches
     )
-    if project_revision and int(revision_item.get("version", project_revision["project_revision"])) != int(project_revision["project_revision"]):
-        stale = True
-    if not style_context_current(conn, row['project_id'], manifest_items):
-        stale = True
-    if not innovation_points.references_current(conn, row['project_id'], innovation_refs):
+    stale = (stale or not _candidate_materials_current(conn, project_id, manifest_items)
+             or bool(writing_source_conflicts(conn, project_id, manifest_items)))
+    artifact = ("writing_candidate", candidate_id, context_row["context_version"])
+    run_id = job["scope"].get("agent_run_id")
+    if run_id:
+        agent_module_context.bind_artifact_run(conn, project_id, artifact, run_id)
+    try:
+        used = _candidate_module_usage(conn, project_id, manifest_items, artifact, run_id)
+    except ProjectServiceError:
+        used = agent_module_context.snapshot_usage(conn, project_id, manifest_items, validate=False)
         stale = True
     candidate_status = "stale" if stale else "candidate_ready"
     conn.execute(
@@ -315,8 +351,7 @@ def complete_job(
         (candidate_id, json.dumps(usage or {}, ensure_ascii=False), stamp, job_id),
     )
     update_event_status(conn, row["project_id"], row["request_id"], candidate_status, candidate_id)
-    innovation_points.record_usage(conn, row["project_id"], innovation_refs, "writing_candidate", candidate_id,
-                                   context_row["context_version"], "正文或章节写作候选")
+    agent_module_context.record_usage(conn, project_id, used, *artifact, "正文或章节写作候选")
     candidate = conn.execute("SELECT * FROM draft_candidates WHERE id=?", (candidate_id,)).fetchone()
     return {
         "job": _decode_job(conn.execute("SELECT * FROM ai_jobs WHERE id=?", (job_id,)).fetchone()),

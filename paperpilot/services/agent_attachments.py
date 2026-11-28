@@ -101,3 +101,16 @@ def create(conn,pid,cid,data):
     conn.execute('INSERT INTO agent_attachments(id,project_id,conversation_id,request_id,filename,sha256,content,size,pages_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
                  (identity,pid,cid,data['request_id'],filename,sha,text,len(content),pages_json,store.stamp()))
     return {'id':identity,'filename':filename,'characters':len(text),'status':'active'}
+
+
+def validate_reference(conn, pid, ref):
+    row = conn.execute("SELECT conversation_id,status,sha256 FROM agent_attachments WHERE id=? AND project_id=?",
+                       (ref['id'], pid)).fetchone()
+    if (not row or row['status'] != 'active' or row['sha256'] != ref.get('version')
+            or ref.get('conversation_id', row['conversation_id']) != row['conversation_id']):
+        raise ProjectServiceError(409, 'source_revoked', '论文附件已移除或换版，请重新预检。')
+
+
+def validate_manifest(conn, pid, manifest):
+    for item in manifest.get('attachments', ()):
+        validate_reference(conn, pid, {'id':item['id'], 'version':item['sha256']})

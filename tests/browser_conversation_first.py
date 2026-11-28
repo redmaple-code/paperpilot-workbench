@@ -50,9 +50,9 @@ def main():
             expect(page.locator('#agentSend')).to_be_enabled(timeout=20000)
             page.locator('#agentInput').fill(text);page.locator('#agentSend').click()
             page.wait_for_function("!document.querySelector('#agentSend').disabled || !document.querySelector('#agentStop').hidden")
-            if page.locator('#agentInput').input_value()==text and page.locator('#agentSettings').is_visible():
-                expect(page.locator('#agentConsent')).to_be_enabled(timeout=15000)
-                page.locator('#agentConsent').check();page.get_by_role('button',name='确认并发送',exact=True).click()
+            if page.locator('#agentComposeGate').is_visible():
+                expect(page.locator('#paperAgentSettings')).to_be_hidden()
+                page.locator('#agentComposeGate').get_by_role('button',name='同意并发送').click()
         send('请帮我建立这个领域的知识地图')
         expect(page.locator('#agentThread .assistant').last).to_contain_text('待验证候选',timeout=60000)
         expect(page.locator('#conversationOutputs [data-output="research"]')).to_be_visible()

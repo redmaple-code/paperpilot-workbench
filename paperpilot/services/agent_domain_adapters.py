@@ -107,11 +107,13 @@ def research_apply(conn, pid, payload, version, selection, request_id):
 
 def adapters():
     from paperpilot.services import agent_planning
-    result = {"outline": {"preview": outline_preview, "apply": outline_apply},
-              "logic": {"preview": logic_preview, "apply": logic_apply},
-              "research": {"preview": research_preview, "apply": research_apply},
-              "planning": {"preview": agent_planning.preview, "apply": agent_planning.apply}}
-    for kind in ["term", "corpus"]:
-        result[kind] = {"preview": lambda conn, pid, payload, version, selection, kind=kind: resource_preview(kind, conn, pid, payload, version, selection),
+    result = {"outline": {"title": "大纲修改提案", "kind": "outline_proposal", "preview": outline_preview, "apply": outline_apply,
+                          "record_result": outline.record_action_result},
+              "logic": {"title": "逻辑图修改提案", "kind": "logic_proposal", "preview": logic_preview, "apply": logic_apply},
+              "research": {"title": "阶段研究候选", "kind": "research_candidate", "preview": research_preview, "apply": research_apply},
+              "planning": {"title": "待讨论的论文方案", "kind": "planning_proposal", "preview": agent_planning.preview, "apply": agent_planning.apply}}
+    for kind, title in [("term", "术语候选"), ("corpus", "语料候选")]:
+        result[kind] = {"title": title, "kind": "term_proposal",
+                        "preview": lambda conn, pid, payload, version, selection, kind=kind: resource_preview(kind, conn, pid, payload, version, selection),
                         "apply": lambda conn, pid, payload, version, selection, request_id, kind=kind: getattr(project_resources, "add_"+kind)(conn, pid, payload)}
     return result

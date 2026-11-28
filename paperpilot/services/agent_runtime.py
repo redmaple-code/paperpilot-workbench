@@ -1,19 +1,20 @@
-"""Agent runtime: the ReAct graph, run lifecycle, events and persistence.
+"""PaperPilot host for Red Maple runs, module inputs, durable calls and recovery.
 
-One node per superstep; tool calls are executed inside the `act` node. That is
-enough structure for deterministic replay without a scheduler.
+Saved graph checkpoints keep their original execution protocol.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import sqlite3
 import time
 import uuid
 from datetime import datetime, timezone
+from functools import partial
 
 from paperpilot.services import agent_context, agent_memory, agent_tools
-from paperpilot.services import agent_conversations as conversations, agent_execution, agent_materials
+from paperpilot.services import agent_conversations as conversations, agent_execution, agent_materials, agent_module_context, agent_task_profiles, agent_policies
 from paperpilot.services.agent_graph import (
     END, Edge, Engine, Graph, Node, RunContext, StateSchema,
     append_cap, append_window, merge_by_id, merge_lru, replace, sum_counters,
@@ -83,6 +84,21 @@ def initialize_schema(conn) -> None:
         kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL,
         UNIQUE(run_id, seq)
       );
+      CREATE TABLE IF NOT EXISTS agent_module_calls(
+        seq INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+        call_id TEXT NOT NULL, consumer TEXT NOT NULL, UNIQUE(run_id,call_id)
+      );
+      CREATE TABLE IF NOT EXISTS agent_module_candidates(
+        run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE, candidate_id TEXT NOT NULL,
+        through_seq INTEGER NOT NULL, PRIMARY KEY(run_id,candidate_id)
+      );
+      CREATE TABLE IF NOT EXISTS agent_read_sources(
+        seq INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+        reference_json TEXT NOT NULL, UNIQUE(run_id,reference_json));
+      CREATE TABLE IF NOT EXISTS agent_artifact_runs(
+        project_id TEXT NOT NULL, kind TEXT NOT NULL, object_id TEXT NOT NULL, version TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES agent_runs(id), through_seq INTEGER NOT NULL, through_read_seq INTEGER NOT NULL,
+        PRIMARY KEY(project_id,kind,object_id,version,run_id));
       CREATE TABLE IF NOT EXISTS agent_contexts(
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, superstep INTEGER NOT NULL,
         tokens_estimated INTEGER NOT NULL DEFAULT 0, layers_json TEXT NOT NULL DEFAULT '{}',
@@ -90,6 +106,9 @@ def initialize_schema(conn) -> None:
         created_at TEXT NOT NULL, UNIQUE(run_id, superstep)
       );
     ''')
+    if 'through_read_seq' not in {r[1] for r in conn.execute("PRAGMA table_info(agent_module_candidates)")}:
+        conn.execute("ALTER TABLE agent_module_candidates ADD COLUMN through_read_seq INTEGER")
+    agent_module_context.initialize_schema(conn)
     conversations.initialize_schema(conn)
     agent_execution.initialize_schema(conn)
     from paperpilot.services import redmaple_runtime
@@ -120,8 +139,9 @@ payload含stage_id、fields与mode，fields使用read_stage返回的真实字段
 
 
 def _task_text(state: dict) -> str:
-    if state.get("_result_grouping"):
-        return "作者要求整理当前论文的结果库。调用 group_result_library 建立分组，然后简短报告结果。"
+    for policy in agent_policies.active(state):
+        if policy.instruction:
+            return policy.instruction(state)
     fields = state.get("stage_fields") or {}
     operators = state.get("operators") or []
     labels = {item["id"]: item["label"] for item in agent_tools_definitions()}
@@ -130,7 +150,7 @@ def _task_text(state: dict) -> str:
         f"阶段：{state.get('stage_id', '')}\n"
         f"研究问题：{fields.get('research_question', '')}\n"
         f"研究范围：{fields.get('scope', '')}\n"
-        + (f"当前研究讨论草稿：{fields['contribution']}\n" if state.get("research_profile") == "scholar_apprentice" and fields.get("contribution") else "")
+        + (f"当前研究讨论草稿：{fields['contribution']}\n" if any(p.draft_fields for p in agent_policies.active(state)) and fields.get("contribution") else "")
         +
         f"选用算子：{', '.join(labels.get(op, op) for op in operators) or '全部'}\n"
         f"作者补充：{state.get('instruction', '')}\n"
@@ -172,11 +192,11 @@ def _node_think(state, ctx):
     system = SYSTEM_PROMPT
     if state.get('agent_identity'):
         system += '\n' + state['agent_identity']['role']
-    if state.get('research_profile') == 'scholar_apprentice':
-        from paperpilot.services.scholar_workspace import POLICY
-        system += '\n' + POLICY
-    if state.get('structure_profile'):
-        system += '\n' + state['structure_profile']
+    for policy in agent_policies.active(state):
+        if policy.prompt:
+            system += '\n' + policy.prompt(state)
+    for key in agent_task_profiles.for_state(state):
+        system += '\n' + agent_task_profiles.PROFILES[key].prompt
     messages = [{"role":"system","content":system}] + [message for message in state.get('messages') or [] if message.get('role') != 'system']
     if not state.get('_task_added'):
         messages.append({'role':'user','content':_task_text(state)+'\n'+state.get('material_text','')
@@ -282,6 +302,9 @@ def _node_act(state, ctx):
                                 "error_code": result.get("error_code", ""),
                                 "elapsed_ms": result.get("elapsed_ms", 0)})
 
+    if candidates and ctx.limits.get('module_contract'):
+        with ctx.limits['conn'] as conn:
+            agent_module_context.remember_candidates(conn, ctx.run_id, candidates)
     return {"messages": messages, "observations": observations, "tool_calls": [],
             "steps": step_deltas, "knowledge": knowledge_delta,
             "candidates": candidates, "working": state.get("working") or {}, '_deliverable': deliverable}, "observe"
@@ -416,16 +439,32 @@ def _summarise(name: str, data: dict, result: dict) -> str:
 
 def _public_run(row):
     d=dict(row)
+    saved = json.loads(d.get("input_json") or "{}")
+    owner = saved.get("module_task") or {}
+    material = (saved.get("_context_manifest") or {}).get("module_context") or {}
+    scope = owner.get("scope") or {}
     return {k:d.get(k) for k in ('id','project_id','conversation_id','turn_id','status','error_code',
         'blocked_reason','supersteps_used','max_supersteps','tokens_used','created_at','updated_at','resume_count')} | {
+        'module':owner.get('module',''), 'title':d.get('goal') or '论文对话',
+        'owner_request_id':owner.get('request_id',''), 'owner_scope':scope,
+        'material_modules':[key for key,value in material.get('modules',{}).items() if value['references']],
         'result':json.loads(d.get('result_json') or '{}'),'budget':json.loads(d.get('budget_json') or '{}'),
         'limits':agent_execution.DEFAULT_LIMITS|json.loads(d.get('limits_json') or '{}')}
 
 
-def get_run(conn,project_id,run_id,after_seq=0):
+def run_summary(conn, project_id, run_id, *, expected_input=None):
     row=conn.execute('SELECT * FROM agent_runs WHERE id=? AND project_id=?',(run_id,project_id)).fetchone()
     if row is None:raise ProjectServiceError(404,'agent_run_not_found','运行记录不存在。')
-    result=_public_run(row)
+    if expected_input:
+        saved = json.loads(row["input_json"])
+        if any(saved.get(key) != value for key, value in expected_input.items()):
+            raise ProjectServiceError(404, "resource_not_found", "运行不属于当前工作区。")
+    return _public_run(row)
+
+
+def get_run(conn,project_id,run_id,after_seq=0):
+    result=run_summary(conn, project_id, run_id)
+    result["output_ids"] = [item[0] for item in conn.execute("SELECT candidate_id FROM agent_module_candidates WHERE run_id=? ORDER BY rowid", (run_id,))]
     result['steps']=[dict(r) for r in conn.execute('SELECT superstep,node,tool,ok,error_code,tokens,elapsed_ms FROM agent_steps WHERE run_id=? ORDER BY rowid',(run_id,))]
     result['events']=[{'seq':r['seq'],'kind':r['kind'],'payload':json.loads(r['payload_json'])} for r in conn.execute('SELECT * FROM agent_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT 200',(run_id,after_seq))]
     result['next_seq']=result['events'][-1]['seq'] if result['events'] else after_seq
@@ -463,102 +502,109 @@ def _tool_fingerprint(include_workspace=True):
 
 def preview(conn,project_id,payload):
     from paperpilot.services import provider_runtime
-    from paperpilot.services.workflow import current_snapshot
+    from paperpilot.services.workflow import conversation_snapshot
     from paperpilot.services.plan_state import plan_from_snapshot
     payload = conversations.bind_request(conn, project_id, payload)
-    from paperpilot.services import result_conversations
     cid=payload.get('conversation_id') or ''
     conversation=conversations.get(conn,project_id,cid) if cid else None
-    grouping = bool(cid and result_conversations.grouping_requested(payload.get('instruction', '')))
-    if grouping:
-        material = {"target": {"scope": "result-library"}, "text": "", "history": [], "manifest": {
-            "scope": "result-library", "excerpt_characters": 0, "selection_characters": 0,
+    policies, purpose = agent_policies.select(payload)
+    isolated = any(p.isolated for p in policies)
+    snapshot=conversation_snapshot(conn,project_id);plan=plan_from_snapshot(snapshot)
+    stage_id=payload.get('stage_id') or plan['stages'][min(int(plan.get('current_index') or 0),4)]['id']
+    if stage_id not in {s['id'] for s in plan['stages']}:raise ProjectServiceError(422,'invalid_stage','阶段不存在。')
+    target = {} if isolated else conversations.validate_target(project_id, payload.get('context_snapshot') or {})
+    scope = agent_module_context.TaskScope(
+        project_id, stage_id, conversation['module_key'] if conversation else '',
+        purpose, target.get('file_path', ''), selected_ids=None if isolated else payload.get('selected_ids') or None)
+    profiles = agent_task_profiles.bind(scope, payload.get('instruction', ''), payload.get('task_modules', ()))
+    scope = dataclasses.replace(scope, task_modules=tuple(profiles),targets=payload.get("module_targets") or None)
+    scope = agent_module_context.select_inputs(conn, scope, payload.get('instruction', ''), target.get('selected_text', ''))
+    inputs, blocks, legacy_refs = agent_module_context.bind(conn, scope)
+    turn_material = agent_module_context.material_for(inputs, blocks, 'turn')
+    if isolated:
+        material = {"target": {"scope": purpose}, "text": "", "history": [], "manifest": {
+            "scope": purpose, "excerpt_characters": 0, "selection_characters": 0,
             "agent_identity": conversations.identity(conversation), "omitted": [], "attachments": [],
         }}
     else:
-        material=agent_materials.build(conn,project_id,payload)
+        material=agent_materials.build(conn,project_id,payload,module_text=turn_material,module_refs=legacy_refs)
+    material['module_blocks'] = blocks
+    material['manifest'].update(legacy_refs, module_context=inputs, task_profiles=profiles)
+    for key in profiles:
+        alias = agent_task_profiles.PROFILES[key].legacy_manifest_key
+        if alias:
+            material['manifest'][alias] = True
     if conversation and payload.get('expected_conversation_revision') not in (None,conversation['revision']):
         raise ProjectServiceError(409,'conversation_stale','会话已变化，请刷新后重试；输入保留。')
-    snapshot=current_snapshot(conn,project_id);plan=plan_from_snapshot(snapshot)
-    stage_id=payload.get('stage_id') or plan['stages'][min(int(plan.get('current_index') or 0),4)]['id']
-    if stage_id not in {s['id'] for s in plan['stages']}:raise ProjectServiceError(422,'invalid_stage','阶段不存在。')
-    research_profile = '' if grouping else payload.get('research_profile', '')
-    from paperpilot.services import innovation_points
-    from paperpilot.services.context import redact_sensitive_text
-    innovations = None if grouping else innovation_points.context(conn, project_id)
-    if innovations:
-        confirmed, _ = redact_sensitive_text(conversations.compact(innovations["items"]))
-        material['text'] += "\n已确认创新点（论文研究主张，证据另行核对）：" + confirmed
-        material['manifest']['innovation_refs'] = innovation_points.references(innovations)
-    skill_identity = ''
-    policy_bytes = 0
-    research_context = None
-    if research_profile == 'scholar_apprentice':
-        from paperpilot.services import scholar_workspace
-        if stage_id != 'STAGE-01':
-            raise ProjectServiceError(422, 'research_stage_invalid', '领域研究模式在研究问题与创新阶段使用。')
-        research, _ = scholar_workspace.agent_snapshot(conn, project_id, cid)
-        research_context = {'workspace': research, 'stage_fields': plan['stages'][0]['fields']}
-        if not research['skill']['available']:
-            raise ProjectServiceError(503, 'scholar_unavailable', research['skill']['reason'])
-        skill_identity = research['skill']['identity']
-        material['text'] += '\n领域研究工作区（候选与待验证记录）：\n' + conversations.compact(research)
-        material['manifest']['research_profile'] = research_profile
-        material['manifest']['research_revision'] = research['revision']
-        material['manifest']['scholar_identity'] = skill_identity
-        material['manifest']['omitted'].extend(research.get('omitted', []))
-        policy_bytes = len(scholar_workspace.POLICY.encode('utf8'))
-        if len((material['text'] + conversations.compact(material['history'])).encode('utf8')) > 32000:
-            raise ProjectServiceError(413, 'research_context_overflow', '当前研究图与会话超出本轮容量，请精简当前研究图后继续。')
+    policy_state = {"run_policies":[p.key for p in policies]}
+    material["manifest"]["run_policies"] = policy_state["run_policies"]
+    if policies:
+        material["manifest"]["policy_revisions"] = {policy.key: policy.revision for policy in policies}
+    extra_authority, public = {}, {"research_context":None}
+    output_tokens = 2000
+    material["delegate_text"] = material["text"]
+    for policy in policies:
+        options = policy.prepare(conn,project_id,{**payload,"stage_id":stage_id},material,plan,turn_material)
+        policy_state.update(options.get("state",{}))
+        extra_authority.update(options.get("authority",{}))
+        public.update(options.get("public",{}))
+        output_tokens = options.get("output_tokens", output_tokens)
+    policy_bytes = sum(len(agent_task_profiles.PROFILES[key].prompt.encode()) for key in profiles)
+    policy_bytes += sum(len(p.prompt(policy_state).encode()) for p in policies if p.prompt and p.purpose=="paper")
     project=conn.execute('SELECT * FROM projects WHERE id=?',(project_id,)).fetchone()
     limits=agent_execution.DEFAULT_LIMITS|payload.get('limits',{})
-    traceify_scope = material['manifest'].get('traceify')
-    output_tokens = 2000
-    if traceify_scope:
-        try:
-            selected = provider_runtime.request_provider(conn, project_id, project['ai_model_id'] or project['model'])
-            output_tokens = min(6000, selected['model_limits'][selected['model']]['output_tokens'])
-        except ProjectServiceError:
-            pass
-    input_bytes = len((material['text'] + material.get('profile_text', '') + conversations.compact(material['history'])).encode('utf8'))
+    input_bytes = len((turn_material + material['text'] + material.get('profile_text', '') + conversations.compact(material['history'])).encode('utf8'))
     admission=provider_runtime.preview_admission(conn,project_id,project['ai_model_id'] or project['model'],
                 input_bytes+output_tokens+policy_bytes,output_tokens)
     provider=admission.get('provider') or {}
     capability=(provider_runtime.configuration(conn,provider['profile_id'],provider['config_revision']).get('capabilities',{}).get(provider.get('model'),{}) if provider else {})
     authority={'provider':provider,'scope':material['target'].get('scope','excerpt'),'limits':limits,
                'tools':_tool_fingerprint(),'project_id':project_id}
-    if research_profile:
-        authority.update(research_profile=research_profile, scholar_identity=skill_identity)
+    authority['module_purpose'] = scope.purpose
+    authority['module_inputs'] = {key: [record['revision'], record['kind'], record['consumers'], record['references']]
+                                  for key, record in inputs['modules'].items() if record['references']}
+    authority.update(extra_authority)
     if material['manifest'].get('agent_identity'):
         authority['agent_identity'] = material['manifest']['agent_identity']
         authority['related_conversation_scope'] = 'paper_parent_or_module_progress'
-        if not grouping and authority['agent_identity']['module_key'] == 'paper':
-            from paperpilot.services import scholar_workspace
-            authority['research_profile'] = 'paper_workspace'
-            authority['scholar_identity'] = scholar_workspace.public_skill().get('identity', '')
-    if traceify_scope:
-        authority['scope'] = 'structure-source'
-        authority['traceify'] = {key:traceify_scope[key] for key in ('workspace_id','source_hash','skill_hash','contract_hash')}
+        if not isolated and authority['agent_identity']['module_key'] == 'paper':
+            for policy in agent_policies.POLICIES.values():
+                if policy.paper_authority:
+                    authority.update(policy.paper_authority())
+    if profiles:
+        authority['task_profiles'] = {
+            key: {**record, 'tools': [name for name in record['tools'] if agent_tools.REGISTRY[name].side_effect == agent_tools.READ]}
+            for key, record in profiles.items()}
     auth_hash=conversations.fingerprint(authority)
     consent=json.loads(conversation['consent_json']) if conversation else {}
-    memory = {'manifest': [], 'items': []} if grouping else agent_memory.recall(conn,project_id,payload.get('instruction',''),limit=6)
+    memory = {'manifest': [], 'items': []} if isolated else agent_memory.recall(conn,project_id,payload.get('instruction',''),limit=6)
     basis={'conversation_id':cid,'revision':conversation['revision'] if conversation else 0,
            'instruction':payload.get('instruction',''),'stage_id':stage_id,'workflow_version':snapshot['version'],
            'material':material,'memory':memory['manifest'],'authority':authority}
+    tools = [agent_tools.REGISTRY[name] for name in agent_policies.tool_names(policy_state, agent_tools.REGISTRY)]
     return {'preview_fingerprint':conversations.fingerprint(basis),'authorization_fingerprint':auth_hash,
             'authorization_required':consent.get('fingerprint')!=auth_hash,
             'generation_allowed':admission['generation_allowed'],'provider_error':admission.get('provider_error',''),
             'provider':provider,'stage_id':stage_id,'base_workflow_version':snapshot['version'],
-            'research_profile':research_profile,
+            **public, 'research_profile':policy_state.get('research_profile',''), '_policy_state':policy_state,
             'conversation_revision':conversation['revision'] if conversation else 0,
-            'context_manifest':material['manifest'],'memory_preview':memory['manifest'], 'research_context': research_context,
-            'tools':[{'name':t.name,'description':t.description,'side_effect':t.side_effect,'max_calls':t.max_calls_per_run} for t in agent_tools.REGISTRY.values()],
+            'context_manifest':material['manifest'],'memory_preview':memory['manifest'],
+            'module_previews':{key: json.loads(block)['content'] for key, block in blocks.items()},
+            'tools':[{'name':t.name,'description':t.description,'side_effect':t.side_effect,'max_calls':t.max_calls_per_run}
+                     for t in tools if agent_task_profiles.tool_allowed(profiles, t.name)],
             'max_supersteps':MAX_SUPERSTEPS,'max_tokens':limits['tokens'],'limits':limits,
             '_material':material,'_memory':memory['items'],'_authority':authority,'_capability':capability,'_output_tokens':output_tokens}
 
 
 def start(conn,project_id,payload,call_ai=None):
-    legacy_digest = conversations.fingerprint({k:v for k,v in payload.items() if k not in ('preview_fingerprint','consent_to_send','possible_cost_confirmed','temporary_key','expected_conversation_revision')})
+    payload = {key: value for key, value in payload.items()
+               if value or key not in ("task_modules", "module_targets", "selected_ids")}
+    if not payload.get('structure_mode') and 'structure_mode' in payload:
+        payload = {key: value for key, value in payload.items() if key != 'structure_mode'}
+    legacy_input = {k:v for k,v in payload.items() if k not in ('preview_fingerprint','consent_to_send','possible_cost_confirmed','temporary_key','expected_conversation_revision')}
+    if legacy_input.get('structure_mode') == 'draft':
+        legacy_input.pop('structure_mode')
+    legacy_digest = conversations.fingerprint(legacy_input)
     payload = conversations.bind_request(conn, project_id, payload)
     cid=payload.get('conversation_id') or ''
     target=conversations.validate_target(project_id,payload.get('context_snapshot') or {})
@@ -588,23 +634,25 @@ def start(conn,project_id,payload,call_ai=None):
         cid=conversations.create(conn,project_id,'旧入口独立运行')['id']
     else:conversations.get(conn,project_id,cid)
     run_id=uuid.uuid4().hex;turn_id=uuid.uuid4().hex;now=stamp()
-    from paperpilot.services.workflow import current_snapshot
-    from paperpilot.services.plan_state import plan_from_snapshot
-    plan=plan_from_snapshot(current_snapshot(conn,project_id))
+    from paperpilot.services.workflow import conversation_snapshot
+    from paperpilot.services.plan_state import confirmed_context, plan_from_snapshot
+    plan=plan_from_snapshot(conversation_snapshot(conn,project_id))
     stage=next(s for s in plan['stages'] if s['id']==current['stage_id'])
+    from paperpilot.services import redmaple_runtime
     state={'goal':payload.get('instruction',''),'instruction':payload.get('instruction',''),'stage_id':stage['id'],
-           'runtime_engine':'redmaple-paperpilot-1' if current['context_manifest'].get('agent_identity') else 'legacy-graph-2',
+           'runtime_engine':redmaple_runtime.VERSION,
            'agent_identity':current['context_manifest'].get('agent_identity',{}),
            'research_profile':current['research_profile'],
-           '_result_grouping':current['context_manifest']['scope'] == 'result-library',
-           'stage_fields':stage['fields'],'operators':payload.get('operators') or [],'target':target,
-           'material_text':current['_material']['text'],'messages':current['_material']['history'],
+           **current['_policy_state'],
+           'task_profiles':current['context_manifest']['task_profiles'],
+           'stage_fields':stage['fields'] if any(p.draft_fields for p in agent_policies.active(current['_policy_state'])) else next(
+               (item['fields'] for item in confirmed_context(plan, include_innovation_candidate=False) if item['id']==stage['id']), {}),
+           'operators':payload.get('operators') or [],'target':target,
+           'material_text':current['_material']['text'],'delegate_material':current['_material']['delegate_text'],
+           'messages':current['_material']['history'],
+           'module_blocks':current['_material']['module_blocks'],
            'memory_items':current['_memory'],'working':agent_memory.new_working(payload.get('instruction',''),stage['id']),
            'knowledge':[],'candidates':[],'steps':[],'_tool_schema':_tool_fingerprint()}
-    if payload.get('structure_workspace_id'):
-        state.update(structure_workspace_id=payload['structure_workspace_id'],
-                     structure_draft_id=payload.get('structure_draft_id',''),
-                     structure_profile=current['_material']['profile_text'])
     saved={k:v for k,v in payload.items() if k!='temporary_key'}|{'conversation_id':cid,'_input_fingerprint':digest,
             '_capability':current['_capability'],'_context_manifest':current['context_manifest'],
             '_structure_output_tokens':current['_output_tokens']}
@@ -648,6 +696,10 @@ def resume_preview(conn,pid,run_id):
     from paperpilot.services import provider_runtime
     row=conn.execute('SELECT * FROM agent_runs WHERE id=? AND project_id=?',(run_id,pid)).fetchone()
     if row is None:raise ProjectServiceError(404,'agent_run_not_found','运行不存在。')
+    if json.loads(row['input_json']).get('module_task'):
+        from paperpilot.services import agent_module_tasks
+        agent_module_context.require_run_current(conn, pid, run_id)
+        return agent_module_tasks.recovery_preview(conn,row)
     if row['status'] not in ('interrupted','failed','blocked'):raise ProjectServiceError(409,'run_not_resumable','此状态不能续跑。')
     if row['runtime_version']!=2:raise ProjectServiceError(409,'checkpoint_incompatible','旧版检查点仅可查看，不能安全续跑。')
     if row['lease_token'] and owner_active(row):raise ProjectServiceError(409,'run_owner_active','原运行仍可能执行；不能同时续跑。')
@@ -656,6 +708,9 @@ def resume_preview(conn,pid,run_id):
     checkpoint=conn.execute('SELECT * FROM agent_checkpoints WHERE run_id=? ORDER BY superstep DESC LIMIT 1',(run_id,)).fetchone()
     state=json.loads(checkpoint['state_json'] if checkpoint else row['state_json'])
     compatible_tools={_tool_fingerprint()}
+    agent_policies.require_current(conn, pid, json.loads(row['input_json']).get('_context_manifest', {}))
+    agent_module_context.require_run_current(conn, pid, run_id)
+    agent_task_profiles.for_state(json.loads(row['state_json']))
     if state.get('runtime_engine') != 'redmaple-paperpilot-1':
         compatible_tools.add(_tool_fingerprint(False))
     if state.get('_tool_schema') not in compatible_tools or state.get('_graph',{'name':'research_agent','version':2})!={'name':'research_agent','version':2}:
@@ -675,12 +730,21 @@ def owner_active(row):
 
 
 def resume(conn,pid,run_id,payload):
+    row = conn.execute("SELECT input_json FROM agent_runs WHERE project_id=? AND id=?", (pid,run_id)).fetchone()
+    if not row:
+        raise ProjectServiceError(404, "agent_run_not_found", "运行不存在。")
+    if json.loads(row[0]).get("module_task"):
+        from paperpilot.services import agent_module_tasks
+        agent_module_tasks.recover_output(conn, pid, run_id, payload)
+        return get_run(conn, pid, run_id)
     digest=conversations.fingerprint(payload)
     prior=conn.execute('SELECT input_hash FROM agent_resume_requests WHERE run_id=? AND request_id=?',(run_id,payload['request_id'])).fetchone()
     if prior:
         if prior['input_hash']!=digest:raise ProjectServiceError(409,'idempotency_key_reused','恢复请求编号已用于不同内容。')
         return get_run(conn,pid,run_id)
     info=resume_preview(conn,pid,run_id)
+    if info.get('recovery') == 'module':
+        raise ProjectServiceError(409, 'module_recovery_required', info['note'])
     if payload['preview_fingerprint']!=info['preview_fingerprint']:raise ProjectServiceError(409,'preview_stale','恢复输入已变化。')
     if not payload.get('consent_to_send') or not payload.get('possible_cost_confirmed'):raise ProjectServiceError(409,'consent_required','请明确确认恢复范围和剩余预算。')
     with conn:
@@ -717,6 +781,9 @@ def _run_worker(database_path,run_id,call_ai):
 
 def _execute_worker(conn,run_id,call_ai):
     from paperpilot.services import provider_runtime
+    owner = conn.execute('SELECT input_json FROM agent_runs WHERE id=?', (run_id,)).fetchone()
+    if owner and json.loads(owner[0]).get('module_task'):
+        return
     token=agent_execution.claim(conn,run_id)
     if token is None:return
     ledger=agent_execution.Ledger(conn,run_id,token)
@@ -726,51 +793,89 @@ def _execute_worker(conn,run_id,call_ai):
     if row['resume_count'] and state.get('_halt') not in (None,'final'):
         state['_next_node']=state.get('_resume_node','think')
     state.pop('_halt',None);state.pop('_stop',None)
-    active_tool={'key':''}
+    module_inputs = (saved.get('_context_manifest') or {}).get('module_context')
+    module_blocks = state.get('module_blocks', {})
     try:
-        def invoke_model(messages,key,tools=None,max_tokens=2000):
-            ledger.check()
-            result=ledger.invoke(key,'model','chat',{'messages':messages,'tools':tools or [],'provider':provider},
-                lambda call_id:provider_runtime.execute_messages(conn,pid,'agent-'+call_id,provider,'conversation_agent',messages,
+        def invoke_model(messages,key,tools=None,max_tokens=2000,*,consumer='turn'):
+            def check_inputs():
+                ledger.check()
+                try:
+                    agent_module_context.check_reads(conn, pid, run_id)
+                    agent_policies.require_current(conn, pid, saved.get('_context_manifest', {}))
+                    agent_module_context.require_current(conn, pid, module_inputs, consumer)
+                    agent_task_profiles.for_state(state)
+                except ProjectServiceError as exc:
+                    raise agent_execution.ExecutionStopped(exc.code, exc.message) from exc
+                return True
+            check_inputs()
+            if module_inputs is not None:
+                text = agent_module_context.material_for(module_inputs, module_blocks, consumer)
+                messages = agent_module_context.with_material(messages, text)
+            def dispatch(call_id):
+                def before_send():
+                    check_inputs()
+                    if module_inputs is not None:
+                        with conn:
+                            conn.execute("""INSERT OR IGNORE INTO agent_module_calls(run_id, call_id, consumer)
+                                            VALUES(?,?,?)""", (run_id, call_id, consumer))
+                    return True
+                return provider_runtime.execute_messages(conn,pid,'agent-'+call_id,provider,'conversation_agent',messages,
                     tools=tools,tool_choice=None,max_tokens=max_tokens,call=call_ai,
-                    scope={'run_id':run_id,'call_id':call_id},guard=lambda:bool(ledger.check())),output_tokens=max_tokens)
+                    scope={'run_id':run_id,'call_id':call_id},guard=before_send)
+            result=ledger.invoke(key,'model','chat',{'messages':messages,'tools':tools or [],'provider':provider},
+                                 dispatch,output_tokens=max_tokens)
+            check_inputs()
             return {k:v for k,v in result.items() if k in ('ok','content','tool_calls','usage','error_code','error','finish_reason')}
         def call_model(messages,current):
             capability=saved.get('_capability') or {}
             cap=int(capability.get('max_tools') or 8)
-            if current.get('_result_grouping'):
-                return invoke_model(messages, f"model:{current.get('_supersteps',0)}",
-                                    [agent_tools.REGISTRY['group_result_library'].schema()])
-            if current.get('structure_workspace_id'):
-                names = ('traceify_context', 'traceify_record_result', 'traceify_read_segments')
-                schemas = [agent_tools.REGISTRY[name].schema() for name in names[:cap]]
-                return invoke_model(messages, f"model:{current.get('_supersteps',0)}", schemas,
-                                    max_tokens=saved.get('_structure_output_tokens',2000))
-            intent='scholar' if current.get('research_profile') == 'scholar_apprentice' else 'writing' if current.get('_writing_intent') else 'structure' if any(h in current.get('instruction','') for h in STRUCTURE_HINTS) else 'research'
-            schemas=agent_tools.tool_schemas(intent,max_tools=cap)
-            schemas = [schema for schema in schemas if not schema['function']['name'].startswith('traceify_')]
-            if current.get('research_profile') != 'scholar_apprentice':
-                schemas = [schema for schema in schemas if schema['function']['name'] != 'scholar_research']
-            return invoke_model(messages,f"model:{current.get('_supersteps',0)}",schemas)
-        def call_plain(messages,max_tokens=2000):
-            return invoke_model(messages,'draft:'+active_tool['key'],max_tokens=max_tokens)
+            policies = agent_policies.active(current)
+            profiles = agent_task_profiles.for_state(current)
+            limited = next((p.allowed(current) for p in policies if p.allowed), None)
+            requested = list(limited) if limited is not None else [name for record in profiles.values() for name in record["tools"]]
+            allowed = set(agent_policies.tool_names(current, agent_tools.REGISTRY))
+            if not requested and limited is None:
+                intent = next((p.legacy_tool_intent for p in policies if p.legacy_tool_intent), "")
+                if not intent:
+                    intent = "writing" if current.get("_writing_intent") else "structure" if any(
+                        hint in current.get("instruction", "") for hint in STRUCTURE_HINTS) else "research"
+                requested = [tool["function"]["name"] for tool in agent_tools.tool_schemas(intent, max_tools=cap)]
+            names = [name for name in requested if name in allowed and agent_task_profiles.tool_allowed(profiles, name)]
+            return invoke_model(messages, f"model:{current.get('_supersteps',0)}",
+                                [agent_tools.REGISTRY[name].schema() for name in names[:cap]],
+                                max_tokens=saved.get("_structure_output_tokens", 2000))
         def call_tool(current,name,args,context,tool_id):
             ledger.check();key=f"tool:{current.get('_supersteps',0)}:{tool_id}"
             if current.get('_task_id'):
                 key = current['_task_id'] + ':' + key
-            active_tool['key']=key
+            consumer = 'tool:' + name
+            call_index = 0
+            def call_plain(messages, max_tokens=2000):
+                nonlocal call_index
+                # Preserve the original first-call key when replaying an older tool step.
+                model_key = 'draft:' + key + (f':{call_index}' if call_index else '')
+                call_index += 1
+                return invoke_model(messages, model_key, max_tokens=max_tokens, consumer=consumer)
+            targets = (module_inputs or {}).get("scope", {}).get("targets") or {}
+            context = dict(context, call_plain=call_plain, module_targets=targets)
+            if module_inputs is not None:
+                context['has_module_material'] = bool(agent_module_context.material_for(module_inputs, module_blocks, consumer))
             tool=agent_tools.REGISTRY.get(name)
             result=ledger.invoke(key,'tool',name,args,lambda _:agent_tools.call_tool(current,name,args,context=context),
                                  timeout=tool.timeout_ms/1000 if tool else 15)
             _event(conn,run_id,'tool_completed',{'tool':name,'ok':result.get('ok'),'error_code':result.get('error_code','')})
             return result
         ctx=RunContext(run_id=run_id,project_id=pid,stage_id=row['stage_id'],
-             limits={'conn':conn,'check':ledger.check,'call_model':call_model,'call_plain':call_plain,'call_tool':call_tool,'conversation_id':row['conversation_id']},
+             limits={'conn':conn,'check':ledger.check,'call_model':call_model,'call_tool':call_tool,'conversation_id':row['conversation_id']},
              checkpoint=lambda value,step,next_node:_checkpoint(conn,run_id,value,step,next_node),
              emit=lambda kind,payload:_event(conn,run_id,kind,payload))
         from paperpilot.services import redmaple_runtime
         ctx.limits['max_tools'] = int((saved.get('_capability') or {}).get('max_tools') or 8)
-        ctx.limits['delegate'] = lambda args: redmaple_runtime.delegate(args, state, ctx, ledger, invoke_model)
+        ctx.limits['module_contract'] = module_inputs is not None
+        def delegate(args):
+            child_model = partial(invoke_model, consumer='delegate:' + args['module_key'])
+            return redmaple_runtime.delegate(args, state, ctx, ledger, child_model)
+        ctx.limits['delegate'] = delegate
         _event(conn,run_id,'run_started',{'attempt':row['resume_count']})
         if state.get('runtime_engine') == redmaple_runtime.VERSION:
             _event(conn,run_id,'runtime_selected',{'engine':redmaple_runtime.VERSION})
@@ -785,6 +890,9 @@ def _execute_worker(conn,run_id,call_ai):
         error=(state.get('final') or {}).get('error','')
         settle(conn,run_id,token,status,result,stop if status!='succeeded' else '',error)
         if status=='succeeded':_write_long_term(conn,pid,run_id,result['cards'],state)
+    except ProjectServiceError as exc:
+        settle(conn,run_id,token,'blocked',{'cards':state.get('candidates') or [],
+               'context_manifest':saved.get('_context_manifest',{})},exc.code,exc.message)
     except agent_execution.ExecutionStopped as exc:
         settle(conn,run_id,token,'cancelled' if exc.code=='cancelled' else 'blocked',
                {'cards':state.get('candidates') or [],'context_manifest':saved.get('_context_manifest',{})},exc.code,str(exc))

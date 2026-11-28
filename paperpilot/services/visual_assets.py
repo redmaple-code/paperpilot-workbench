@@ -230,6 +230,14 @@ def list_assets(conn: sqlite3.Connection, project_id: str, include_archived: boo
     return [read(conn, project_id, r["id"]) for r in rows]
 
 
+def version_catalog(conn, project_id):
+    return [dict(row) for row in conn.execute("""
+        SELECT a.id AS asset_id,a.title,v.id,v.version_no FROM figure_assets a
+        JOIN figure_asset_versions v ON v.asset_id=a.id AND v.project_id=a.project_id
+        WHERE a.project_id=? AND a.status='active' AND v.status='ready'
+        ORDER BY a.title,v.version_no DESC,a.id""", (project_id,))]
+
+
 def fingerprint(payload: dict[str, Any]) -> str:
     return digest(compact(payload).encode("utf-8"))
 
@@ -400,7 +408,7 @@ def materialize_manifest(conn: sqlite3.Connection, storage_root: Path, project_i
         target.write_bytes(source.read_bytes())
 
 
-def reconcile_storage(conn: sqlite3.Connection, storage_root: Path, project_id: str, *, cleanup: bool = False, grace_seconds: int = 3600) -> dict:
+def reconcile_storage(conn: sqlite3.Connection, storage_root: Path, project_id: str, *, cleanup: bool = False, grace_seconds: int = 3600, selected: set[str] | None = None) -> dict:
     """Report damaged immutable files and remove only old, unreferenced staging files."""
     base = managed_path(storage_root, project_id, "")
     rows = conn.execute("SELECT * FROM figure_asset_versions WHERE project_id=?", (project_id,)).fetchall()
@@ -426,9 +434,23 @@ def reconcile_storage(conn: sqlite3.Connection, storage_root: Path, project_id: 
                 continue
             relative = path.relative_to(base).as_posix()
             orphaned.append(relative)
-            if cleanup:
+            if cleanup and (selected is None or relative in selected):
                 path.unlink()
                 removed.append(relative)
     return {"damaged": damaged, "orphaned_files": orphaned, "removed_files": removed,
             "cleanup_applied": cleanup, "current_versions_changed": False,
             "next_action": "缺失文件需从受控备份恢复对应版本；不会静默改用其他图像。" if damaged else "受管版本可用。"}
+
+
+def agent_inventory(conn, scope):
+    return [dict(row) for row in conn.execute("""SELECT a.id,a.title,v.id AS version_id,v.version_no AS version,v.sha256
+        FROM figure_assets a JOIN figure_asset_versions v ON v.id=a.current_version_id AND v.project_id=a.project_id
+        WHERE a.project_id=? AND a.status='active' AND v.status='ready' ORDER BY a.id""",(scope.project_id,))]
+
+
+def agent_target(conn, pid, target):
+    item = asset(conn,pid,target["id"])
+    row = version(conn,pid,target["version"])
+    if item["status"]!="active" or row["asset_id"]!=target["id"] or row["status"]!="ready":
+        raise ProjectServiceError(409,"asset_unavailable","所选图像版本已失效。")
+    return {"id":item["id"],"version":row["id"],"title":item["title"],"version_no":row["version_no"],"sha256":row["sha256"]}

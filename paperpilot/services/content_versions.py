@@ -79,6 +79,23 @@ def version_map(conn: sqlite3.Connection, project_id: str) -> dict[str, int]:
     return result
 
 
+def file_catalog(conn, project_id):
+    return [dict(row) for row in conn.execute("""
+        SELECT f.path, COALESCE(MAX(v.version), 0) AS version FROM files f
+        LEFT JOIN content_versions v ON v.project_id=f.project_id AND v.target_kind='file' AND v.target_path=f.path
+        WHERE f.project_id=? GROUP BY f.path ORDER BY f.path""", (project_id,))]
+
+
+def current_file(conn, project_id, path):
+    row = conn.execute("""SELECT f.path,f.content,COALESCE((
+        SELECT MAX(v.version) FROM content_versions v
+        WHERE v.project_id=f.project_id AND v.target_kind='file' AND v.target_path=f.path),0) AS version
+        FROM files f WHERE f.project_id=? AND f.path=?""", (project_id, path)).fetchone()
+    if row is None:
+        raise ProjectServiceError(404, "content_missing", "当前论文中找不到该文件。")
+    return dict(row)
+
+
 def _current_content(conn: sqlite3.Connection, project_id: str, kind: str, path: str) -> str:
     if kind == "outline":
         row = conn.execute("SELECT content FROM outline WHERE project_id=?", (project_id,)).fetchone()
@@ -230,3 +247,17 @@ def apply_bundle(
         )
         result[key] = saved["version"]
     return result
+
+
+def agent_history(conn, scope):
+    return [dict(r) for r in conn.execute("""SELECT id,target_kind,target_path,version,parent_version,restored_from_version,source
+        FROM content_versions WHERE project_id=? AND (?='' OR target_path=?) ORDER BY created_at DESC,id LIMIT 20""",
+        (scope.project_id,scope.file_path,scope.file_path))]
+
+
+def agent_version(conn, pid, target):
+    row = conn.execute("SELECT id AS id,version AS version,target_kind,target_path,content FROM content_versions WHERE project_id=? AND id=?",
+                       (pid,target["id"])).fetchone()
+    if not row or str(row["version"])!=target["version"]:
+        raise ProjectServiceError(409,"module_target_changed","所选稿件版本已变化或不属于当前论文。")
+    return dict(row)

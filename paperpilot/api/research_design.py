@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException
 from paperpilot.domain.research_design_schemas import (
     ResearchDesignApplyIn, ResearchDesignGenerateIn, ResearchDesignPreviewIn, ResearchDedupIn,
 )
-from paperpilot.services import research_design
+from paperpilot.services import corpus_lifecycle, research_design
 from paperpilot.services.project_errors import ProjectServiceError
 
 
@@ -51,7 +51,7 @@ def create_router(database, project_read, project_write, call_ai):
     @router.get("/resources")
     def resources(project_id: str):
         with connection(project_id) as conn:
-            return {"resources": [dict(r) for r in conn.execute("SELECT c.id,c.title,s.version,length(s.content) AS characters FROM corpus c JOIN corpus_source_versions s ON s.corpus_id=c.id WHERE c.project_id=? AND s.permission_state='authorized' AND s.status='active' AND s.version=(SELECT max(t.version) FROM corpus_source_versions t WHERE t.corpus_id=c.id) ORDER BY c.title LIMIT 100", (project_id,))]}
+            return {"resources": corpus_lifecycle.research_sources(conn, project_id)}
 
     @router.post("")
     def generate(project_id: str, payload: ResearchDesignGenerateIn):

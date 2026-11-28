@@ -49,7 +49,7 @@ def safe_path(value: str) -> str:
     return normalized
 
 
-def _sections(text: str, suffix: str) -> list[dict]:
+def sections(text: str, suffix: str) -> list[dict]:
     if suffix in TEX_SUPPORT or suffix in {'.csv', '.bib'}:
         return []
     pattern = (r'(?m)^\s*\\(chapter|section|subsection|subsubsection)\*?\s*\{([^{}\n]+)\}'
@@ -100,7 +100,7 @@ def _text(name: str, raw: bytes, suffix: str) -> Material:
                 source.warnings.append('部分表格行的列数与表头不一致，保留原值供核对。')
         except csv.Error:
             source.warnings.append('存在无法解析的 CSV 行，原文件可核对。')
-    source.fragments = _sections(value, suffix) or [{'location': '全文', 'text': value, 'heading': '', 'level': 0}]
+    source.fragments = sections(value, suffix) or [{'location': '全文', 'text': value, 'heading': '', 'level': 0}]
     return source
 
 

@@ -289,7 +289,7 @@
     if (!project) return;
     const token=++workspaceLoad,previousId=projectId(),id=project.project.id;
     state.project = project;
-    if(previousId!==id){state.workflow=null;state.pendingAction=null;state.drafts=[];recoveryCopies=[];copyCursor=null;++copyPageRequest;++copyPreviewRequest;reviewedShared.clear();$('#continuationOutlineNode').replaceChildren(new Option('请选择大纲节点',''));$('#continuationOutlineNode').dataset.version='';$('#continuationOutlineStatus').textContent='正在读取当前论文的大纲节点。';$('#revisionCopies').replaceChildren(new Option('请选择恢复副本',''));$('#revisionCopiesMore').hidden=true;$('#revisionCopyPreview').value='';$('#revisionSharedPreview').value='';$('#revisionCopyStatus').textContent='';$('#workflowPreview').textContent='正在加载所选论文的上下文。';$('#workflowSources').replaceChildren();$('#workflowPreflightControls').replaceChildren();}
+    if(previousId!==id){state.jobs=[];state.agentRuns=[];state.workflow=null;state.pendingAction=null;state.drafts=[];recoveryCopies=[];copyCursor=null;++copyPageRequest;++copyPreviewRequest;reviewedShared.clear();$('#continuationOutlineNode').replaceChildren(new Option('请选择大纲节点',''));$('#continuationOutlineNode').dataset.version='';$('#continuationOutlineStatus').textContent='正在读取当前论文的大纲节点。';$('#revisionCopies').replaceChildren(new Option('请选择恢复副本',''));$('#revisionCopiesMore').hidden=true;$('#revisionCopyPreview').value='';$('#revisionSharedPreview').value='';$('#revisionCopyStatus').textContent='';$('#workflowPreview').textContent='正在加载所选论文的上下文。';$('#workflowSources').replaceChildren();$('#workflowPreflightControls').replaceChildren();}
     activeEditorPath = $("#fileSelect").value || project.files?.[0]?.path || "";
     if (!project.workflow_enabled) {
       $("#workflowStatus").textContent = "该旧论文没有工作流快照，不会自动迁移。";
@@ -298,6 +298,7 @@
       $("#workflowWorkItems").textContent = "旧论文未进入 REQ-001 工作流。";
       $("#workflowCandidate").replaceChildren();
       $("#workflowJobHistory").replaceChildren();
+      await refreshJobs();
       return;
     }
     await refreshWorkflow();
@@ -459,10 +460,11 @@
   }
 
   async function refreshJobs() {
-    if (!projectId() || !state.project?.workflow_enabled) return;
-    const id=projectId(),token=workspaceLoad,jobs=await api(`/api/projects/${id}/ai-jobs?limit=20`);
+    if (!projectId()) return;
+    const id=projectId(),token=workspaceLoad;
+    const [jobs,runs]=await Promise.all([api(`/api/projects/${id}/ai-jobs?limit=20`),api(`/api/projects/${id}/agent/runs`)]);
     if(id!==projectId()||token!==workspaceLoad)return;
-    state.jobs=jobs;
+    state.jobs=jobs; state.agentRuns=runs;
     renderJobs();
   }
 
@@ -569,7 +571,8 @@
       const id=projectId(),count=Number($('#continuationSegments').value||1),prompt=$('#workflowAssistPrompt').value.trim();
       const plan=pp.continuationPlanSnapshot?.()||{subgoals:[]};
       const effectivePrompt=pp.continuationRequestPrompt?.(prompt||goal,plan.subgoals)||prompt||goal;
-      await previewContext('continue',effectivePrompt,{...target,batchPlan:{...plan,count}},async(preview,request)=>{
+      const outlineNodeIds = [...new Set(plan.subgoals.length ? plan.subgoals.map(item => item.outline_node_id) : [node])];
+      await previewContext('continue',effectivePrompt,{...target,outlineNodeIds,batchPlan:{...plan,count}},async(preview,request)=>{
       if(id!==projectId()||$('#continuationGoal').value.trim()!==goal||Number($('#continuationSegments').value||1)!==count||$('#continuationOutlineNode').value!==node||Number($('#continuationOutlineNode').dataset.version||0)!==outlineVersion)throw new Error('续写目标、次数或大纲节点已变化，请重新预览。');
       if(JSON.stringify(plan)!==JSON.stringify(pp.continuationPlanSnapshot?.()||{subgoals:[]}))throw new Error('逐段目标或整批预算已变化，请重新预览。');
       await api(`/api/projects/${id}/continuations`, {
@@ -578,6 +581,7 @@
           request_id: request, target_kind: target.kind, target_path: target.path,
           base_version: target.baseVersion, anchor_start: target.start, anchor_end: target.end,
           goal, segment_count:count,prompt,context_version:preview.version,outline_node_id:node,outline_version:outlineVersion,
+          scope_outline_context: true,
           subgoals:plan.subgoals,hard_budget_tokens:plan.hard_budget_tokens,hard_budget_amount:plan.hard_budget_amount,
           temporary_key:pp.takeTemporaryCredential?.(preview.provider?.profile_id)||'',
         })
@@ -616,6 +620,49 @@
       : "暂无 AI 任务";
     const host = $("#workflowJobHistory");
     host.replaceChildren();
+    const runs = state.agentRuns || [];
+    if (!latest && runs.length) status.textContent = `最近运行 · ${runs[0].title} · ${labels[runs[0].status] || runs[0].status}`;
+    for (const run of runs) {
+      const row = document.createElement('details'), summary = document.createElement('summary');
+      summary.textContent = `${run.title} · ${labels[run.status] || run.status} · ${prettyTime(run.created_at)}`;
+      row.append(summary);
+      const details = document.createElement('p');
+      details.textContent = [`红枫运行 ${run.id}`,run.owner_request_id && `模块请求 ${run.owner_request_id}`,
+        run.material_modules?.length && `材料模块 ${run.material_modules.join('、')}`,
+        Object.keys(run.owner_scope || {}).length && `授权范围 ${JSON.stringify(run.owner_scope)}`,
+        run.output_ids?.length && `关联产物 ${run.output_ids.join('、')}`,run.blocked_reason || run.error_code].filter(Boolean).join(' · ');
+      row.append(details);
+      const link = document.createElement('a');
+      if (run.module) {
+        link.href = pp.paperWorkspaceUrl('/modules/'+encodeURIComponent(run.module),'',projectId());
+        link.textContent = '打开所属模块';
+      } else {
+        const url = new URL(pp.paperWorkspaceUrl('/','chat',projectId()),location.href);
+        url.searchParams.set('conversation',run.conversation_id);
+        link.href = url.href; link.textContent = '打开运行会话';
+      }
+      row.append(link);
+      if (run.module && !run.output_ids?.length && ['succeeded','interrupted','failed','blocked'].includes(run.status)) {
+        const recover = document.createElement('button');
+        recover.type = 'button'; recover.textContent = '核对原运行回执';
+        const id = projectId(), path = `/api/projects/${id}/agent/runs/${run.id}/resume`;
+        recover.onclick = async () => {
+          recover.disabled = true;
+          try {
+            const info = await api(path + '/preview', {method:'POST'});
+            if (projectId() !== id) return;
+            if (info.recovery !== 'known_output') { announce(info.note); return; }
+            if (!window.confirm(info.note)) return;
+            await api(path, {method:'POST', body:JSON.stringify({request_id:requestId(),
+              preview_fingerprint:info.preview_fingerprint, consent_to_send:true, possible_cost_confirmed:true})});
+            if (id === projectId()) { await refreshJobs(); announce('已从原回执恢复，产物可在所属模块审阅。'); }
+          } catch (error) { if (id === projectId()) announce(error.message, true); }
+          finally { recover.disabled = false; }
+        };
+        row.append(recover);
+      }
+      host.append(row);
+    }
     for (const item of state.jobs) {
       const row = document.createElement("div");
       row.className = "workflow-job-row";
@@ -698,8 +745,17 @@
     article.append(heading);
     const sourceList = document.createElement("p");
     sourceList.className = "muted";
-    sourceList.textContent = `上下文来源：${(candidate.context_sources || []).filter(source => source.kind !== "omission").map(source => source.label).filter(Boolean).join("、") || "无"}`;
+    const sourceLabels = (candidate.context_sources || [])
+      .filter(source => source.kind !== "omission" && source.label)
+      .map(source => source.kind === "corpus" ? `${source.label} v${source.version}` : source.label);
+    sourceList.textContent = `上下文来源：${sourceLabels.join("、") || "无"}`;
     article.append(sourceList);
+    for (const conflict of candidate.source_conflicts || []) {
+      const line = document.createElement("p");
+      line.className = "validation-error";
+      line.textContent = conflict.message;
+      article.append(line);
+    }
     const costLine = document.createElement("p");
     costLine.className = "candidate-cost";
     const usage = candidate.usage || {};
@@ -877,11 +933,21 @@
       : { kind: "file", path: $("#fileSelect").value, version: pp.data?.files?.find(item => item.path === $("#fileSelect").value)?.version || 0 };
   }
 
+  let selectedHistory=null;
+  pp.agentPageTarget=key=>{
+    if (key==='versions' && selectedHistory?.pid===projectId()) return selectedHistory.target;
+    if (key==='recovery') {
+      const item=recoveryCopies.find(row=>row.copy_id===$('#revisionCopies').value);
+      if(item)return {id:item.copy_id,version:item.updated_at};
+    }
+  };
   async function refreshContentHistory() {
     if (!projectId() || !state.project?.workflow_enabled) return;
     const target = historyTarget();
     if (!target.version) return;
-    const versions = await api(`/api/projects/${projectId()}/versions?target_kind=${target.kind}&target_path=${encodeURIComponent(target.path)}`);
+    const pid = projectId(), token = workspaceLoad;
+    const versions = await api(`/api/projects/${pid}/versions?target_kind=${target.kind}&target_path=${encodeURIComponent(target.path)}`);
+    if (pid !== projectId() || token !== workspaceLoad || historyTarget().path !== target.path) return;
     const host = $("#workflowContentHistory");
     host.replaceChildren();
     const current = versions[0];
@@ -907,6 +973,12 @@
       const text = document.createElement("span");
       text.textContent = `v${item.version} · ${item.source} · ${prettyTime(item.created_at)}${item.version === target.version ? " · 当前" : ""}`;
       row.append(text);
+      if(pp.standaloneModuleId==='versions'){
+        const select=document.createElement('button');select.type='button';select.textContent='选择此版本用于对话';
+        const pid=projectId();
+        select.onclick=()=>{if(projectId()!==pid)return;selectedHistory={pid,target:{id:item.id,version:String(item.version)}};announce(`已选择 v${item.version}，点击「与 Agent 讨论」可预览发送内容。`);};
+        row.append(select);
+      }
       if (item.version !== target.version) {
         const restore = document.createElement("button");
         restore.textContent = "恢复";
@@ -951,7 +1023,8 @@
         method: "POST",
         body: JSON.stringify({
           action, target_kind: target.kind, target_path: target.path,
-          prompt, content: target.content, selection: target.selection, context_source_ids: []
+          prompt, content: target.content, selection: target.selection, context_source_ids: [],
+          ...(target.outlineNodeIds ? { outline_node_ids: target.outlineNodeIds } : {})
         })
       });
       if(id!==projectId())return;

@@ -74,6 +74,10 @@ body.conversation-first { --cf-sidebar: 232px; --cf-content: 800px; }
 .studio.conversation-first .cf-artifact-heading h2 { font-size: 13px; font-weight: 500; margin: 0 auto 0 0; }
 .studio.conversation-first .cf-artifact-heading button { font-size: 11px; border: 0; background: transparent; padding: 5px 8px; min-height: 38px; }
 .studio.conversation-first .cf-artifact .ws-center { display: block; width: 100%; flex: 1; min-height: 0; overflow: auto; padding: 20px; }
+.cf-innovation-pane { display: none; }
+.studio.conversation-first .cf-innovation-artifact .cf-artifact > .ws-center { display: none; }
+.cf-innovation-artifact #openManuscriptResults { display: none; }
+.cf-innovation-artifact .cf-innovation-pane { display: block; flex: 1; min-height: 0; overflow: auto; background: #fff; }
 .studio.conversation-first .cf-artifact #workspace-planning > .ws-subnav,
 .studio.conversation-first .cf-research-artifact .research-heading,
 .studio.conversation-first .cf-research-artifact #researchActions,

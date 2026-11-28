@@ -66,3 +66,17 @@
   .studio #openCurrentModuleAgent { padding: 6px 9px; font-size: 10px; }
   .studio #agentModelDialog { padding: 18px; }
 }
+.agent-compose-gate:not([hidden]) {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f7f7f7;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.agent-compose-gate p { margin: 0; }
+.agent-compose-gate details { max-height: 140px; overflow: auto; }
+.agent-compose-gate summary { cursor: pointer; }
+.agent-compose-gate button { justify-self: start; }

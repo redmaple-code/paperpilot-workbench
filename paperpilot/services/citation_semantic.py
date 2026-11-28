@@ -11,6 +11,11 @@ _ROLES = {"support", "counterevidence", "expression_example", "metadata_only", "
 _CITATION_RE = re.compile(r"\\cite\w*\{([^}]+)\}")
 
 
+from paperpilot.services import agent_module_tasks
+
+MODULE_TASK = agent_module_tasks.ModuleTask("citation", "引用支撑比对", "citation", "citation_result_stale_after_provider")
+
+
 def model_input(report: dict[str, Any], source_ids: list[str] | None = None) -> dict[str, Any]:
     claims = [
         {

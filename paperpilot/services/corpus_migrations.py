@@ -8,6 +8,11 @@ from paperpilot.services.project_errors import ProjectServiceError
 
 
 def initialize_schema(conn):
+    # Old local copies had no source version or recorded model-use permission.
+    conn.execute("""INSERT OR IGNORE INTO corpus_source_versions
+        (corpus_id,version,content,source,source_kind,permission_state,status,created_at)
+        SELECT id,1,content,source,'legacy','unknown','active',? FROM corpus c
+        WHERE NOT EXISTS (SELECT 1 FROM corpus_source_versions s WHERE s.corpus_id=c.id)""", (corpus._now(),))
     conn.execute('''CREATE TABLE IF NOT EXISTS corpus_curation_migrations(
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, corpus_id TEXT NOT NULL,
         curation_id TEXT NOT NULL, from_source_version INTEGER NOT NULL,

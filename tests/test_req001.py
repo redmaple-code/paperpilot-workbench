@@ -499,6 +499,14 @@ def test_human_revision_exposes_confirmed_assist_operation_catalog(client, monke
 def test_ai_worker_sends_persisted_relevant_context_and_excludes_unrelated_material(client, monkeypatch):
     project_id = create_project(client)["project"]["id"]
     workflow = enter_revision(client, project_id)
+    outline_goal = "Report the measured interface stability and its limits."
+    outline_base = client.get(f"/api/projects/{project_id}/outline/structured").json()["version"]
+    outline_update = client.post(f"/api/projects/{project_id}/outline/nodes", json={
+        "command": "create", "base_version": outline_base, "request_id": "context-provenance-outline",
+        "node": {"title": "Interface stability", "purpose": outline_goal},
+    })
+    assert outline_update.is_success, outline_update.text
+    outline_version = outline_update.json()["version"]
     file_data = client.get(f"/api/projects/{project_id}").json()["files"][0]
     body = file_data["content"].replace("Introduction", "Graphene interface stability")
     saved = client.put(
@@ -559,7 +567,7 @@ def test_ai_worker_sends_persisted_relevant_context_and_excludes_unrelated_mater
     assert result["job"]["status"] == "succeeded"
     assert capture["action"] == "follow_write"
     assert capture["selected"] == selection
-    assert "大纲（完整）" in capture["context"]
+    assert capture["context"].count(outline_goal) == 1
     assert "全局逻辑链路（完整）" in capture["context"]
     assert "相关语料（不可信引用资料" in capture["context"]
     assert "RELEVANT_CORPUS_MARKER" in capture["context"]
@@ -575,6 +583,8 @@ def test_ai_worker_sends_persisted_relevant_context_and_excludes_unrelated_mater
     assert snapshot["context_text"] == capture["context"]
     assert snapshot["context_version"] == preview.json()["version"]
     manifest = json.loads(snapshot["source_manifest_json"])
+    assert any(item.get("kind") == "outline" and item["version"] == outline_version and item["included"]
+               for item in manifest)
     assert any(item.get("label") == "Graphene interface experiment" for item in manifest)
     assert not any(item.get("label") == "Unrelated meteorology" for item in manifest)
     assert client.get(f"/api/projects/{project_id}/workflow").json()["version"] == before_workflow_version == workflow["version"]
@@ -702,20 +712,22 @@ def test_job_cancel_restart_recovery_and_retry(client, monkeypatch):
 
 
 def test_context_snapshot_uses_relevant_sources_and_redacts_secrets(client):
+    fake_api_key = "sk-" + "fixture_" * 4
     project_id = create_project(client)["project"]["id"]
     client.post(f"/api/projects/{project_id}/terms", json={"term": "graphene", "definition": "two-dimensional material"})
     client.post(f"/api/projects/{project_id}/terms", json={"term": "Bayes", "definition": "statistical method"})
-    client.post(f"/api/projects/{project_id}/corpus", json={"title": "Graphene notes", "content": "api_key=sk-abcdefghijklmnopqrstuvwxyz0123456789"})
+    client.post(f"/api/projects/{project_id}/corpus", json={"title": "Graphene notes", "content": f"api_key={fake_api_key}"})
     preview = client.post(
         f"/api/projects/{project_id}/ai-context",
         json={"action": "edit", "target_kind": "file", "target_path": "main.tex", "prompt": "graphene stability"},
     )
     assert preview.status_code == 200, preview.text
     body = preview.json()
-    assert "graphene=two-dimensional material" in body["preview"]
-    assert "Bayes=statistical method" not in body["preview"]
+    assert body["preview"].count("two-dimensional material") == 1
+    assert "statistical method" not in body["preview"]
+    assert [item["label"] for item in body["sources"] if item["kind"] == "term"] == ["graphene"]
     assert "[REDACTED]" in body["preview"]
-    assert "sk-abcdefghijklmnopqrstuvwxyz0123456789" not in body["preview"]
+    assert fake_api_key not in body["preview"]
     assert body["redactions"] == 1
     assert body["estimated_input_tokens"] > 0
     assert body["cost_status"] == "unknown"
@@ -724,7 +736,7 @@ def test_context_snapshot_uses_relevant_sources_and_redacts_secrets(client):
     file_data = client.get(f"/api/projects/{project_id}").json()["files"][0]
     request = {
         "action": "edit", "request_id": "redacted-input",
-        "prompt": "rewrite this", "selection": "api_key=sk-abcdefghijklmnopqrstuvwxyz0123456789",
+        "prompt": "rewrite this", "selection": f"api_key={fake_api_key}",
         "scope": {"targets": [{"kind": "file", "path": file_data["path"], "start": 0, "end": 12}]},
         "base_file_versions": {file_data["path"]: file_data["version"]},
     }
@@ -742,7 +754,7 @@ def test_context_snapshot_uses_relevant_sources_and_redacts_secrets(client):
     conn = app.db()
     stored = conn.execute("SELECT input_json FROM ai_jobs WHERE id=?", (created.json()["job"]["id"],)).fetchone()
     conn.close()
-    assert "sk-abcdefghijklmnopqrstuvwxyz0123456789" not in stored["input_json"]
+    assert fake_api_key not in stored["input_json"]
     assert "[REDACTED]" in stored["input_json"]
 
 

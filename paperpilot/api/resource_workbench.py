@@ -105,9 +105,13 @@ def create_router(db, project_or_404, writable, clean_path, call_ai):
     def publish_domain_reference_batch(domain_id: str, payload: DomainReferenceTermBatchIn):
         return compare_using(domain_reference_terms.publish_batch, domain_id, payload.model_dump(), write=True)
 
+    @router.post('/api/domains/{domain_id}/terms')
+    def create_domain_term(domain_id: str, payload: TermEditIn):
+        return compare_using(domain_reference_terms.save_term, domain_id, None, payload.model_dump(), write=True)
+
     @router.put('/api/domains/{domain_id}/terms/{term_id}')
     def edit_domain_term(domain_id: str, term_id: str, payload: TermEditIn):
-        return compare_using(domain_reference_terms.edit_term, domain_id, term_id, payload.model_dump(), write=True)
+        return compare_using(domain_reference_terms.save_term, domain_id, term_id, payload.model_dump(), write=True)
 
     @router.get('/api/domains/{domain_id}/resources/{resource_id}/versions')
     def shared_history(domain_id: str, resource_id: str):

@@ -214,18 +214,25 @@ test('a known host refusal leaves no unknown external request', async t => {
   assert.ok(Object.values(base.snapshot().calls).every(call => call.status === 'failed'));
 });
 
-test('time budget stops acceptances and a bounded failed task allows a new task', async t => {
-  const script = scripted([async () => {
-    await new Promise(done => setTimeout(done, 40)); return assistant('late');
-  }, assistant('new task')]);
-  const base = await createAgentBase({ model, ...script, limits: { seconds: 0.01 } });
+test('a dispatched call that outlives its budget requires reconciliation before new work', async t => {
+  const late = deferred();
+  const reply = assistant('late');
+  const script = scripted([() => late.promise, assistant('new task')]);
+  const base = await createAgentBase({ model, ...script, limits: { seconds: 0.5 } });
   t.after(() => base.close());
   const first = await base.prompt('slow', { requestId: 'slow' });
   assert.equal(first.status, 'blocked');
   assert.equal(first.errorCode, 'time_exhausted');
+  assert.equal(script.requests.length, 1);
+  await assert.rejects(base.resume('slow'), { code: 'result_unknown' });
+  await assert.rejects(base.prompt('new task', { requestId: 'new' }), { code: 'result_unknown' });
+  late.resolve(reply);
+  const unknown = Object.values(base.snapshot().calls).find(call => call.status === 'unknown');
+  await base.reconcile(unknown.key, reply);
   await assert.rejects(base.resume('slow'), { code: 'budget_exhausted' });
   base.limits.seconds = 10;
   assert.equal((await base.prompt('new task', { requestId: 'new' })).status, 'succeeded');
+  assert.equal(script.requests.length, 2);
 });
 
 test('a tool call identifier cannot be reused for a different tool with identical arguments', async t => {

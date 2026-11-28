@@ -4,15 +4,31 @@
   pp.agentCards.register('innovation_draft', (card, context) => {
     const container = document.createElement('article');
     if (card.project_id !== context.project_id) return container;
+    container.className = 'paper-innovation-card';
+    const label = document.createElement('strong');
+    label.textContent = {primary:'主创新建议', secondary:'副创新建议'}[card.suggested_role] || '论文创新点';
     const title = document.createElement('p');
     title.textContent = card.summary || card.title;
+    container.append(label, title);
+    if (card.source_location || card.support_count) {
+      const detail = document.createElement('small');
+      detail.textContent = [card.source_location, card.support_count && `${card.support_count} 项工作支撑`].filter(Boolean).join(' · ');
+      container.append(detail);
+    }
     const action = document.createElement('a');
     action.textContent = '审阅创新点候选';
-    action.href = '/innovations?' + new URLSearchParams({project: card.project_id, point: card.id});
-    container.append(title, action);
+    const innovations = window.paperpilotInnovations;
+    const path = innovations.conversationPath(card.id);
+    action.href = innovations.conversationUrl(card.project_id, card.id);
+    action.addEventListener('click', event => {
+      if (!pp.openPaperArtifact || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      pp.openPaperArtifact('innovations', path);
+    });
+    container.append(action);
     return container;
   });
-  if (!pp || pp.standaloneOutline || pp.standaloneTerms || !document.querySelector('#agentChat')) return;
+  if (!pp || pp.standaloneModule || pp.standaloneOutline || pp.standaloneTerms || !document.querySelector('#agentChat')) return;
   const $ = selector => document.querySelector(selector);
   const node = (tag, text, className) => {
     const element = document.createElement(tag);
@@ -55,8 +71,16 @@
       const actions=node('div',undefined,'paper-tool-actions');
       if(item.id!=='results'||pp.resultModuleView)actions.append(node('small',item.execution));
       actions.append(button('打开',async()=>{directory.close();await pp.openPaperTool(item);}));
-      if(item.execution==='Agent 可执行')actions.append(button('交给 Agent',async()=>{
-        directory.close();pp.openWorkspace('chat');await pp.openModuleAgent('paper',`请帮我处理${item.title}。`);
+      if (item.standalone_path) {
+        const link = node('a', '打开独立页', 'paper-tool-page');
+        link.href = pp.paperWorkspaceUrl(item.standalone_path);
+        link.target = '_blank';
+        link.rel = 'noopener';
+        actions.append(link);
+      }
+      if(item.task_modules?.length)actions.append(button(item.execution==='Agent 可执行' ? '交给 Agent' : '带入对话',async()=>{
+        if(item.id==='innovations'){directory.close();await pp.askInnovationAgent();return;}
+        directory.close();pp.openWorkspace('chat');await pp.openModuleAgent(item.module,`请帮我处理${item.title}。`,item.task_modules);
       }));
       row.append(description,actions);groups.get(item.group).append(row);
     }
@@ -145,8 +169,6 @@
   const settingsHeading=node('div',undefined,'paper-directory-heading'),settingsTitle=node('h2','对话设置');settingsTitle.id='paperAgentSettingsTitle';
   settingsHeading.append(settingsTitle,button('返回对话',()=>settingsDialog.close()));
   settingsDialog.append(settingsHeading,$('#agentSettings'));document.body.append(settingsDialog);
-  const confirmSend=button('确认并发送',()=>{settingsDialog.close();$('#agentSend').click();});
-  confirmSend.className='primary';settingsDialog.append(confirmSend);
   document.addEventListener('paperpilot:agent-settings',event=>{
     if(event.detail.open){if(!settingsDialog.open)settingsDialog.showModal();}else if(settingsDialog.open)settingsDialog.close();
   });

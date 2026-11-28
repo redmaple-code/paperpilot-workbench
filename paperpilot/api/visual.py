@@ -53,9 +53,9 @@ def create_router(database: Callable, project_read: Callable, project_write: Cal
             return assets.reconcile_storage(conn, storage_root(), project_id)
 
     @router.post("/storage-recovery")
-    def storage_recovery(project_id: str):
+    def storage_recovery(project_id: str, payload: dict[str, list[str]] | None = None):
         with connection(project_id, True) as conn:
-            return assets.reconcile_storage(conn, storage_root(), project_id, cleanup=True)
+            return assets.reconcile_storage(conn, storage_root(), project_id, cleanup=True, selected=None if payload is None else set(payload.get("files",[])))
 
     @router.get("/assets/{asset_id}")
     def read_asset(project_id: str, asset_id: str):

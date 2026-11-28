@@ -13,14 +13,15 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def ensure_source_version(conn: sqlite3.Connection, corpus_id: str, content: str, source: str = "", source_kind: str = "manual") -> dict[str, Any]:
+def ensure_source_version(conn: sqlite3.Connection, corpus_id: str, content: str, source: str = "", source_kind: str = "manual",
+                          *, permission_state: str = "authorized") -> dict[str, Any]:
     row = conn.execute("SELECT version FROM corpus_source_versions WHERE corpus_id=? ORDER BY version DESC LIMIT 1", (corpus_id,)).fetchone()
     if row:
         return {"corpus_id": corpus_id, "version": int(row["version"]), "created": False}
     stamp = _now()
     conn.execute(
         "INSERT INTO corpus_source_versions(corpus_id,version,content,source,source_kind,permission_state,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
-        (corpus_id, 1, content, source, source_kind, "authorized", "active", stamp),
+        (corpus_id, 1, content, source, source_kind, permission_state, "active", stamp),
     )
     return {"corpus_id": corpus_id, "version": 1, "created": True}
 
@@ -37,6 +38,112 @@ def _current_source(conn: sqlite3.Connection, corpus_id: str) -> sqlite3.Row:
     if row is None:
         raise ProjectServiceError(409, "source_version_missing", "语料没有可用原文版本。")
     return row
+
+
+def copy_source_text(conn, corpus_id):
+    current = _current_source(conn, corpus_id)
+    if current["permission_state"] == "revoked" or current["status"] != "active":
+        raise ProjectServiceError(409, "source_unavailable", "此语料来源已撤权或失效，请核对可复用版本。")
+    return {"content":current["content"], "source":current["source"]}
+
+
+_CURRENT_SOURCE = """ FROM corpus c JOIN corpus_source_versions s ON s.corpus_id=c.id
+    AND s.version=(SELECT MAX(version) FROM corpus_source_versions WHERE corpus_id=c.id)"""
+_SOURCE_ALLOWED = "s.status='active' AND s.permission_state='authorized'"
+
+
+def authorized_source(conn, project_id, source, *, with_text=False):
+    """Resolve a reference to the still-authorized current source in this paper."""
+    source_id, version = source.get("id"), source.get("version")
+    if not isinstance(source_id, str) or not source_id or type(version) is not int or version < 1:
+        raise ProjectServiceError(422, "invalid_source", "请提供语料来源编号和原文版本。")
+    denied = f"语料 {source_id} v{version} 在此论文中不可用，请重新选择来源。"
+    if source.get("project_id", project_id) != project_id:
+        raise ProjectServiceError(403, "access_denied", denied)
+    columns = "c.id,c.project_id,c.title,s.version,s.source,s.source_kind,s.permission_state,s.status"
+    if with_text:
+        columns += ",s.content"
+    row = conn.execute("SELECT " + columns + _CURRENT_SOURCE + " WHERE c.project_id=? AND c.id=?",
+                       (project_id, source_id)).fetchone()
+    if row and row["permission_state"] == "revoked":
+        raise ProjectServiceError(403, "access_denied", f"语料「{row['title']}」v{version} 的授权已撤回。")
+    if not row or row["permission_state"] != "authorized" or row["status"] != "active":
+        raise ProjectServiceError(403, "access_denied", denied)
+    if version != row["version"]:
+        raise ProjectServiceError(409, "stale_version",
+                                  f"语料「{row['title']}」已从 v{version} 更新至 v{row['version']}，请核对后重新生成。")
+    return row
+
+
+def validate_agent_reference(conn, project_id, source):
+    authorized_source(conn, project_id, source)
+
+
+def validate_agent_references(conn, project_id, sources):
+    for source in sources:
+        validate_agent_reference(conn, project_id, source)
+
+
+def writing_source_conflicts(conn, project_id, manifest):
+    """Report conflicts for only the corpus references included in a writing snapshot."""
+    conflicts = []
+    for source in manifest:
+        if source.get("kind") != "corpus":
+            continue
+        try:
+            validate_agent_reference(conn, project_id, source)
+        except ProjectServiceError as exc:
+            conflicts.append({"kind": "corpus", "id": source.get("id"), "version": source.get("version"),
+                              "label": source.get("label", ""), "code": exc.code, "message": exc.message})
+    return conflicts
+
+
+def selected_excerpt(conn, project_id, ref, limit):
+    row = authorized_source(conn, project_id, ref, with_text=True)
+    return {"id":row["id"], "title":row["title"], "version":row["version"],
+            "total_characters":len(row["content"]), "excerpt":row["content"][:limit]}
+
+
+def commit_import_evidence(conn, project_id, import_id, *, title, source, source_url, fragments,
+                           fallback_text, attachment_path, parser_version):
+    """Write the confirmed evidence and its indexed v1 in the caller's OA transaction."""
+    fragments = [{**piece, "text": str(piece.get("text", "")).strip()}
+                 for piece in fragments if isinstance(piece, dict)]
+    fragments = [piece for piece in fragments if piece["text"]]
+    content = "\n\n".join(piece["text"] for piece in fragments) or fallback_text.strip()
+    if not content:
+        raise ProjectServiceError(422, "import_empty_evidence", "预览中没有可确认的原文，请重新获取。")
+    evidence_id, corpus_id = uuid.uuid4().hex[:16], uuid.uuid4().hex[:12]
+    conn.execute("""INSERT INTO external_evidence(id,project_id,import_id,source_url,content,fragments_json,
+        attachment_path,confirmed_at,source_version) VALUES(?,?,?,?,?,?,?,?,?)""",
+        (evidence_id, project_id, import_id, source_url, content, json.dumps(fragments, ensure_ascii=False),
+         attachment_path, _now(), parser_version))
+    conn.execute("""INSERT INTO corpus(id,project_id,title,content,source,source_project_id,source_resource_id)
+        VALUES(?,?,?,?,?,?,?)""", (corpus_id, project_id, title, content, source, "", evidence_id))
+    version = ensure_source_version(conn, corpus_id, content, source, "oa_import")["version"]
+    rebuild_index(conn, project_id, corpus_id, version)
+    return {"evidence_id": evidence_id, "corpus_id": corpus_id, "source_version": version}
+
+
+def import_evidence_receipt(conn, project_id, import_id):
+    """Read the originally confirmed source, including after its current version advances."""
+    row = conn.execute("""SELECT e.id AS evidence_id,c.id AS corpus_id,s.version AS source_version
+        FROM external_evidence e
+        LEFT JOIN (corpus c JOIN corpus_source_versions s ON s.corpus_id=c.id
+                   AND s.version=1 AND s.source_kind='oa_import')
+          ON c.source_resource_id=e.id AND c.project_id=e.project_id
+        WHERE e.project_id=? AND e.import_id=? ORDER BY e.confirmed_at DESC LIMIT 1""",
+        (project_id, import_id)).fetchone()
+    return dict(row) if row else {"evidence_id": None, "corpus_id": None, "source_version": None}
+
+
+def revoke_import_sources(conn, project_id, import_id):
+    corpus_ids = conn.execute("""SELECT c.id FROM corpus c JOIN external_evidence e
+        ON c.source_resource_id=e.id AND c.project_id=e.project_id
+        WHERE e.project_id=? AND e.import_id=?""", (project_id, import_id)).fetchall()
+    conn.executemany("""UPDATE corpus_source_versions SET permission_state='revoked',status='superseded'
+        WHERE corpus_id=?""", corpus_ids)
+    conn.executemany("DELETE FROM corpus_index_chunks WHERE corpus_id=?", corpus_ids)
 
 
 def lineage(conn: sqlite3.Connection, project_id: str, corpus_id: str) -> dict[str, Any]:
@@ -105,34 +212,32 @@ def rebuild_index(conn: sqlite3.Connection, project_id: str, corpus_id: str, sou
     return {"corpus_id": corpus_id, "source_version": int(source["version"]), "chunk_count": len(chunks), "status": "indexed"}
 
 
-def search_index(conn: sqlite3.Connection, project_id: str, query: str, corpus_id: str | None = None, limit: int = 20) -> dict[str, Any]:
+def search_index(conn: sqlite3.Connection, project_id: str, query: str, corpus_id: str | None = None, limit: int = 20, *, allow_empty=False) -> dict[str, Any]:
     query = " ".join(str(query or "").split())
-    if not query:
+    if not query and not allow_empty:
         raise ProjectServiceError(422, "query_required", "语料检索需要关键词。")
     terms = [term.lower() for term in query.split() if term]
     limit = max(1, min(int(limit), 100))
     params: list[Any] = [project_id]
-    where = "c.project_id=? AND s.permission_state='authorized' AND s.status='active' AND i.status='active'"
+    where = "c.project_id=? AND " + _SOURCE_ALLOWED + " AND i.status='active'"
     if corpus_id:
         where += " AND c.id=?"
         params.append(corpus_id)
     rows = conn.execute(
-        "SELECT c.id AS corpus_id,c.title,c.source,s.version AS source_version,i.chunk_index,i.content,i.start_offset,i.end_offset,i.location, "
+        "SELECT c.id AS corpus_id,c.title,s.source,s.version AS source_version,i.chunk_index,i.content,i.start_offset,i.end_offset,i.location, "
         "CASE WHEN e.attachment_path<>'' AND oi.status='imported' AND json_extract(oi.preview_json,'$.content_kind')='pdf' "
-        "THEN oi.id ELSE NULL END AS pdf_import_id "
-        "FROM corpus c JOIN corpus_source_versions s ON s.corpus_id=c.id "
-        "JOIN corpus_index_chunks i ON i.corpus_id=s.corpus_id AND i.source_version=s.version "
+        "THEN oi.id ELSE NULL END AS pdf_import_id" + _CURRENT_SOURCE +
+        " JOIN corpus_index_chunks i ON i.corpus_id=s.corpus_id AND i.source_version=s.version "
         "LEFT JOIN external_evidence e ON e.id=c.source_resource_id AND e.project_id=c.project_id AND s.source_kind='oa_import' AND s.version=1 "
         "LEFT JOIN oa_imports oi ON oi.id=e.import_id AND oi.project_id=e.project_id "
-        "WHERE " + where + " AND s.version=(SELECT MAX(s2.version) FROM corpus_source_versions s2 WHERE s2.corpus_id=s.corpus_id) "
-        "ORDER BY c.id,i.chunk_index",
+        "WHERE " + where + " ORDER BY c.id,i.chunk_index",
         params,
     ).fetchall()
     matches = []
     for row in rows:
         haystack = str(row["content"]).lower()
         hit_terms = [term for term in terms if term in haystack]
-        if not hit_terms:
+        if terms and not hit_terms:
             continue
         matches.append({**dict(row), "score": len(hit_terms), "match_reasons": [f"命中：{term}" for term in hit_terms]})
     matches.sort(key=lambda item: (-item["score"], item["corpus_id"], item["chunk_index"]))
@@ -195,3 +300,23 @@ def decide_refresh(conn: sqlite3.Connection, project_id: str, candidate_id: str,
         rebuild_index(conn, project_id, row["corpus_id"], version)
         result["source_version"] = version
     return result
+
+
+_AVAILABLE_SOURCES = _CURRENT_SOURCE + " WHERE c.project_id=? AND " + _SOURCE_ALLOWED + " ORDER BY c.title,c.id"
+
+
+def agent_source_inventory(conn, scope):
+    return [dict(r) for r in conn.execute("SELECT c.id,c.title,s.version,s.source_kind" + _AVAILABLE_SOURCES, (scope.project_id,))]
+
+
+def research_sources(conn, project_id):
+    return [dict(r) for r in conn.execute("SELECT c.id,c.title,s.version,length(s.content) AS characters" +
+                                         _AVAILABLE_SOURCES + " LIMIT 100", (project_id,))]
+
+
+def writing_sources(conn, pid):
+    return [dict(row) for row in conn.execute("SELECT c.id,c.title,s.source,s.content,s.version" + _AVAILABLE_SOURCES, (pid,))]
+
+
+def agent_import_inventory(conn, scope):
+    return [r for r in agent_source_inventory(conn,scope) if r["source_kind"]=="oa_import"]

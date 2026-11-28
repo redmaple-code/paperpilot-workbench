@@ -3,7 +3,7 @@
   const pp = window.paperpilot;
   const $ = selector => document.querySelector(selector);
   const library = $('#resultAuthorLibrary'), detail = $('#resultAuthorDetail');
-  if (!pp?.agentCards || pp.standaloneOutline || pp.standaloneTerms || !library || !detail) return;
+  if (!pp?.agentCards || pp.standaloneModule || pp.standaloneOutline || pp.standaloneTerms || !library || !detail) return;
   const store = window.paperpilotAgentStore;
   const pid = () => pp.current?.project?.id || '';
   const cid = () => $('#agentConversation')?.value || '';
@@ -524,16 +524,24 @@
   function showCardDetail(project, card) {
     const bar = el('div',undefined,'result-author-actions'), notice = status('');
     detail.append(heading(card.title,card.kind === 'insert' && card.state === 'saved' ? '已插入正文' : states[card.state],resultSummary(card)));
-    if (card.innovation_claims?.length) {
+    const annotations = card.module_annotations || {};
+    for (const [key, item] of Object.entries(annotations)) {
+      if (key === 'innovations') continue;
+      const block = document.createElement('details');
+      block.append(el('summary', item.label), el('pre', JSON.stringify(item.content, null, 2)));
+      detail.append(block);
+    }
+    const claims = annotations.innovations?.content || card.innovation_claims;
+    if (claims?.length) {
       const block = document.createElement('details');
       const label = document.createElement('summary');
       label.textContent = '本次结果对应的创新主张';
       block.append(label);
-      for (const claim of card.innovation_claims) {
+      for (const claim of claims) {
         const row = document.createElement('p');
         const target = document.createElement('a');
         target.textContent = claim.claim;
-        target.href = '/innovations?' + new URLSearchParams({project: card.project_id, point: claim.point_id, version: claim.version});
+        target.href = window.paperpilotInnovations.conversationUrl(card.project_id, claim.point_id, claim.version);
         row.append(target);
         block.append(row);
       }

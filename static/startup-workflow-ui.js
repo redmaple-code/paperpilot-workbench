@@ -8,6 +8,25 @@
   const uid=()=>crypto.randomUUID(),base=pid=>`/api/projects/${pid}/workflow/startup`;
   const message=e=>{try{return JSON.parse(e.message).detail?.message||e.message;}catch{return e.message;}};
   function status(text,error=false){$("#startupStatus").textContent=text;$("#startupStatus").dataset.error=error;}
+  $('#comparePlanVersion').onclick=async()=>{
+    const pid=projectId, version=Number($('#planHistoryVersion').value);
+    if (!view || !Number.isInteger(version) || version<1) return status('请输入有效的历史版本。',true);
+    try {
+      const [old,latest]=await Promise.all([pp.api(base(pid)+'/history/'+version),pp.api(base(pid))]);
+      if (pid!==projectId) return;
+      const lines=[];
+      for (const stage of latest.plan.stages) {
+        const before=old.plan.stages.find(item=>item.id===stage.id);
+        if (before?.status!==stage.status) lines.push(`${stage.title} · ${before?.status || '无'} → ${stage.status}`);
+        for (const key of Object.keys(stage.fields)) {
+          if (before?.fields[key]!==stage.fields[key]) lines.push(`${stage.title} / ${latest.definitions.find(d=>d.id===stage.id).fields[key]}\n旧　${before?.fields[key] || '空'}\n现　${stage.fields[key] || '空'}`);
+        }
+        if (JSON.stringify(before?.source_refs || [])!==JSON.stringify(stage.source_refs || [])) lines.push(`${stage.title} · 来源已变化\n旧　${(before?.source_refs || []).map(sourceText).join('、')}\n现　${(stage.source_refs || []).map(sourceText).join('、')}`);
+      }
+      $('#planVersionDiff').textContent=`v${version} → v${latest.workflow_version}\n`+(lines.join('\n') || '阶段、字段和来源相同。');
+    } catch(error) { if (pid===projectId) status(error.message,true); }
+  };
+  document.addEventListener('paperpilot:project-changed',()=>$('#planVersionDiff').textContent='');
   function current(item=view){return item?.plan.stages.find(s=>s.id===selectedStage)||item?.plan.stages[item.plan.current_index];}
   function selectedActions(){return view?.stage_actions?.[current()?.id]||view?.allowed_actions||[];}
   function provenanceText(item){const stage=current(item),lineage=item.plan.lineage;return [stage.invalidated_reason,stage.skip_reason?"跳过原因："+stage.skip_reason:"",lineage?`复制来源：${projectNames.get(lineage.source_project_id)||lineage.source_project_id} · v${lineage.source_version} · ${new Date(lineage.copied_at).toLocaleString()}。当前论文需重新核验。`:""].filter(Boolean).join(" ");}
@@ -97,7 +116,23 @@
   pp.renderStartup=(startup,workflow)=>{
     const pid=pp.current?.project?.id;
     if(!pid||!startup||busy)return;
-    if(pid!==projectId){projectId=pid;selectedStage=startup.current_stage;try{const held=sessionStorage.getItem('paperpilot.plan.stage.'+pid);if(startup.definitions.some(stage=>stage.id===held))selectedStage=held;}catch{}pp.selectedStartupStage=selectedStage;view=null;dirty=false;$("#startupConflict").hidden=true;$("#startupLocalBackup").hidden=true;}
+    if (pid !== projectId) {
+      projectId = pid;
+      selectedStage = startup.current_stage;
+      if (pp.standaloneModuleId === 'research') {
+        selectedStage = 'STAGE-01';
+      } else {
+        try {
+          const held = sessionStorage.getItem('paperpilot.plan.stage.' + pid);
+          if (startup.definitions.some(stage => stage.id === held)) selectedStage = held;
+        } catch {}
+      }
+      pp.selectedStartupStage = selectedStage;
+      view = null;
+      dirty = false;
+      $("#startupConflict").hidden = true;
+      $("#startupLocalBackup").hidden = true;
+    }
     if(dirty&&view&&startup.workflow_version!==view.workflow_version){showConflict(startup);return;}
     render(startup,dirty);
     if(!dirty)restoreHeld();

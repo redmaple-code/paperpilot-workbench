@@ -213,7 +213,7 @@ def finish_audit(conn,audit_id,status,error_code='',usage=None,elapsed_ms=0):
         (status,error_code or '',compact(safe_usage(usage)),max(0,int(elapsed_ms)),stamp(),audit_id))
 
 
-def execute_call(conn,project_id,request_id,snapshot,action,prompt,content='',selection='',context='',*,max_tokens=4000,max_job_tokens=16000,temporary_key=None,call=None,scope=None,guard=None):
+def execute_call(conn,project_id,request_id,snapshot,action,prompt,content='',selection='',context='',*,max_tokens=4000,max_job_tokens=16000,temporary_key=None,call=None,scope=None,guard=None,audit_id=None):
     """Shared admission for synchronous advisory consumers, never manuscript writes."""
     from paperpilot.services.context import redact_sensitive_text
     from paperpilot.services.ai_jobs import estimate_tokens
@@ -229,14 +229,20 @@ def execute_call(conn,project_id,request_id,snapshot,action,prompt,content='',se
     admit_tokens(config,snapshot['model'],estimate,max_tokens)
     if estimate+max_tokens>max_job_tokens:raise ProjectServiceError(422,'budget_exceeded','完整请求和输出预留超过任务硬上限，未发送；请缩小操作范围。')
     credential=resolve_credentials(conn,snapshot['profile_id'],snapshot['config_revision'],temporary_key=temporary_key)
-    aid=uuid.uuid4().hex;started=time.perf_counter()
+    aid=audit_id or uuid.uuid4().hex
+    started=time.perf_counter()
     with conn:
         if not conn.in_transaction:conn.execute('BEGIN IMMEDIATE')
-        prior=conn.execute('SELECT status,scope_hash FROM ai_provider_audit WHERE project_id=? AND request_id=? AND action=?',(project_id,request_id,action)).fetchone()
-        if prior:
-            same=prior['scope_hash']==hashlib.sha256(compact(scope or {}).encode()).hexdigest()
-            raise ProjectServiceError(409,'advisory_request_already_sent' if same else 'idempotency_key_reused','此请求已有发送/处理中记录，不会自动重复发送；请先核对结果和可能费用，变更配置或输入时创建新预览。')
-        begin_audit(conn,aid,project_id,request_id,snapshot,action,hashlib.sha256(compact(values).encode()).hexdigest(),scope or {})
+        if audit_id:
+            existing=conn.execute("SELECT * FROM ai_provider_audit WHERE id=? AND project_id=? AND action=?",(aid,project_id,action)).fetchone()
+            if not existing or existing['profile_id']!=snapshot['profile_id'] or existing['model_id']!=snapshot['model'] or existing['status']!='admitted':
+                raise ProjectServiceError(409,'provider_audit_mismatch','模块请求与原提供方授权不一致。')
+        else:
+            prior=conn.execute('SELECT status,scope_hash FROM ai_provider_audit WHERE project_id=? AND request_id=? AND action=?',(project_id,request_id,action)).fetchone()
+            if prior:
+                same=prior['scope_hash']==hashlib.sha256(compact(scope or {}).encode()).hexdigest()
+                raise ProjectServiceError(409,'advisory_request_already_sent' if same else 'idempotency_key_reused','此请求已有发送记录，请核对结果和可能费用。')
+            begin_audit(conn,aid,project_id,request_id,snapshot,action,hashlib.sha256(compact(values).encode()).hexdigest(),scope or {})
     try:
         verify_request(conn,snapshot)
         if guard and not guard():raise ProjectServiceError(409,'context_permission_stale','发送前正文、来源或授权已变化，请重新预览。')

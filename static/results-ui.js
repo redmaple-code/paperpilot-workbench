@@ -293,6 +293,7 @@
 
   function selectVersion(version) {
     state.version = version;
+    if (version && state.dataset) pp.rememberModuleTarget?.('visual/results', {dataset: state.dataset.id, resultVersion: version.id});
     $("resultProcessForm").reset();
     $("resultChartForm").reset();
     $("resultProcessPanel").open = false;
@@ -489,11 +490,18 @@
 
   function loadOnOpen() {
     if (!visible() || !state.project || state.job) return;
-    const requested = state.requested;
+    const target = pp.moduleTarget?.('visual/results');
+    const requested = state.requested || (target?.has('dataset') ? {
+      datasetId: target.get('dataset'), versionId: target.get('resultVersion'),
+    } : null);
     state.requested = null;
     perform("正在读取结果数据…", async valid => {
       await loadList(requested?.datasetId, requested?.versionId);
-      if (valid()) status(readOnly() ? "论文已发布，当前可查看和下载数据。" : "");
+      if (!valid()) return;
+      const missing = requested && (requested.datasetId !== state.dataset?.id ||
+        requested.versionId && requested.versionId !== state.version?.id);
+      status(missing ? "链接指定的数据集或版本不可用，已显示可用条目。"
+        : readOnly() ? "论文已发布，当前可查看和下载数据。" : "", Boolean(missing));
     });
   }
 

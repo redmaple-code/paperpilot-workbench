@@ -34,16 +34,29 @@
   let chosenChunks = [], chosenItems = new Map(), uploadKeys = new WeakMap(), modelPending = null;
   let resultModule = '', resultFilter = 'all', resultQuery = '', resultPage = 1;
   const projectsNeedingRefresh = new Set();
-  const dialog = node('dialog',null,{class:'manuscript-import-dialog','aria-labelledby':'manuscriptImportTitle'});
+  const standalone = pp.standaloneModuleId === 'manuscript-import';
+  const dialog = node(standalone ? 'section' : 'dialog',null,{
+    class:standalone ? 'manuscript-import-dialog manuscript-import-page' : 'manuscript-import-dialog',
+    'aria-labelledby':'manuscriptImportTitle',
+  });
   const title = node('h2','导入已有论文',{id:'manuscriptImportTitle'});
   const status = node('p',null,{id:'manuscriptImportStatus',role:'status','aria-live':'polite'});
   const content = node('div',null,{class:'manuscript-import-content'});
   const header = node('div',null,{class:'paper-directory-heading'});
   const close = node('button','关闭',{type:'button'});
   close.onclick = () => dialog.close();
-  header.append(title,close);
+  header.append(title);
+  if (!standalone) header.append(close);
   dialog.append(header,status,content);
-  document.body.append(dialog);
+  (standalone ? pp.standaloneModuleHost : document.body).append(dialog);
+
+  function rememberBatch(id) {
+    if (!standalone) return;
+    const url = new URL(location.href);
+    if (id) url.searchParams.set('import', id);
+    else url.searchParams.delete('import');
+    history.replaceState(null, '', url);
+  }
 
   async function request(path, method='GET', body) {
     const response = await fetch(path,{method,headers:body ? {'Content-Type':'application/json'} : {},
@@ -58,6 +71,7 @@
       resultModule = ''; resultFilter = 'all'; resultQuery = ''; resultPage = 1;
     }
     batch = value;
+    rememberBatch(value.id);
     model = null;
     preview = initialPreview;
     chosenChunks = [];
@@ -84,11 +98,13 @@
     const [all,history] = await Promise.all([request('/api/projects'),request(endpoint)]);
     projects = all.filter(item=>!item.archived && item.lifecycle_state!=='published');
     batch = null;
+    rememberBatch('');
     content.replaceChildren();
     const select = node('select',null,{'aria-label':'导入目标'});
     select.append(new Option('新建论文',''));
     for (const project of projects) select.append(new Option(project.name,project.id));
-    if (projects.some(item=>item.id===pp.current?.project?.id)) select.value=pp.current.project.id;
+    const preferred = pp.current?.project?.id || new URLSearchParams(location.search).get('project');
+    if (projects.some(item=>item.id===preferred)) select.value=preferred;
     const name = node('input',null,{maxlength:160,placeholder:'新论文名称'});
     const nameLabel = label('新论文名称',name);
     const refreshTarget = () => {nameLabel.hidden = Boolean(select.value);};
@@ -255,6 +271,13 @@
   async function openTool(id) {
     if (!batch.project_id) return;
     const pid=batch.project_id;
+    if (standalone) {
+      const directory = id && await request(`/api/projects/${pid}/agent/tools`);
+      const tool = directory && directory.items.find(item=>item.id===id);
+      if (id && !tool) throw new Error('此工作区入口暂不可用。');
+      location.assign(pp.paperWorkspaceUrl(tool?.standalone_path || '/', tool ? '' : 'chat', pid));
+      return;
+    }
     if (pp.current?.project?.id!==pid || projectsNeedingRefresh.has(pid)) {
       if (pp.current?.project?.id && await pp.flushEditorChanges?.()===false) return;
       await pp.loadProject(pid);
@@ -434,7 +457,23 @@
       const list=node('ul');
       for (const value of batch.analyses) {
         const outcomes=value.result.outcomes||[];
-        list.append(node('li',`${statusNames[value.status]||value.status} · ${outcomes.map(v=>`第 ${v.index+1} 批 ${statusNames[v.status]||v.status}${v.message?' '+v.message:''}`).join('；')}`));
+        const item = node('li', `${statusNames[value.status]||value.status} · ${outcomes.map(v=>`第 ${v.index+1} 批 ${statusNames[v.status]||v.status}${v.message?' '+v.message:''}`).join('；')}`);
+        if (!readonly && ['running','interrupted','partial'].includes(value.status)) {
+          item.append(button('核对已收到的分片', async () => {
+            const batchId = batch.id, root = path('');
+            const receipts = await request(root + '/analyses/' + encodeURIComponent(value.request_id) + '/receipts');
+            if (batch?.id !== batchId) return;
+            const known = receipts.filter(row => row.recovery === 'known_output');
+            if (!known.length) { status.textContent = receipts.map(row => row.note).join(' ') || '没有待回填的已知分片。'; return; }
+            if (!window.confirm(`按原回执回填 ${known.length} 个分片，本次外发 0 次。继续？`)) return;
+            for (const row of known) {
+              await request(root + '/runs/' + row.run_id + '/recover', 'POST', {request_id:crypto.randomUUID(),
+                preview_fingerprint:row.preview_fingerprint, consent_to_send:true, possible_cost_confirmed:true});
+            }
+            if (batch?.id === batchId) await openBatch(batchId);
+          }));
+        }
+        list.append(item);
       }
       content.append(expandable('AI 分析记录',list));
     }
@@ -460,9 +499,14 @@
     })));
   }
   pp.openManuscriptImport=()=>{
-    if (!dialog.open) dialog.showModal();
+    if (!standalone && !dialog.open) dialog.showModal();
     return run(startScreen);
   };
+  const importId=new URLSearchParams(location.search).get('import');
+  if (standalone) {
+    run(importId ? () => openBatch(importId) : startScreen);
+    return;
+  }
   const launcher=button('导入已有论文',()=>{
     if (!dialog.open) dialog.showModal();
     return startScreen();
@@ -494,7 +538,6 @@
     if (!dialog.open) dialog.showModal();
     await startScreen();
   }));
-  const importId=new URLSearchParams(location.search).get('import');
   if (importId) {
     dialog.showModal();
     run(()=>openBatch(importId));
